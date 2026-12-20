@@ -4,11 +4,12 @@ import { Dropdown, Tooltip, Tree } from 'antd';
 import { DownOutlined } from '@ant-design/icons';
 import * as remote from '@electron/remote';
 import { Menu } from 'util/menus/Menu';
-import { getOS } from 'util/operating-systems';
+import { getOS, OS } from 'util/operating-systems';
 import { Services } from 'components-react/service-provider';
 import { useVuex } from 'components-react/hooks';
 import HelpTip from 'components-react/shared/HelpTip';
 import Scrollable from 'components-react/shared/Scrollable';
+import { canOpenAsLinuxCopy, openLinuxCopy } from 'components-react/shared/openLinuxCopy';
 import { AutomationsIcon } from 'components-react/shared/icons';
 import { useTree, IOnDropInfo } from 'components-react/hooks/useTree';
 import { $t } from 'services/i18n';
@@ -123,7 +124,13 @@ function SceneSelector() {
   }
 
   function loadCollection(id: string) {
-    if (SceneCollectionsService.getCollection(id)?.operatingSystem !== getOS()) return;
+    const collection = SceneCollectionsService.getCollection(id);
+    if (collection && canOpenAsLinuxCopy(collection)) {
+      setShowDropdown(false);
+      openLinuxCopy(collection);
+      return;
+    }
+    if (collection?.operatingSystem !== getOS()) return;
 
     SceneCollectionsService.actions.load(id);
     setShowDropdown(false);
@@ -144,13 +151,19 @@ function SceneSelector() {
             onClick={() => loadCollection(collection.id)}
             className={cx(styles.dropdownItem, {
               [styles.osMismatch]: getOS() !== collection.operatingSystem,
+              [styles.convertible]: canOpenAsLinuxCopy(collection),
             })}
+            title={canOpenAsLinuxCopy(collection) ? $t('Open as Linux copy') : undefined}
             data-name={collection.name}
           >
             <i
               className={cx(
                 'fab',
-                collection.operatingSystem === 'win32' ? 'fa-windows' : 'fa-apple',
+                {
+                  [OS.Windows]: 'fa-windows',
+                  [OS.Mac]: 'fa-apple',
+                  [OS.Linux]: 'fa-linux',
+                }[collection.operatingSystem],
               )}
             />
             {collection.name}

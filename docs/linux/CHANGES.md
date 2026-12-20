@@ -11,6 +11,8 @@ keep their branches. The commits on `linux-port` follow the same order as this l
   PulseAudio and PipeWire (`pulse_*`), cameras (`v4l2_input`). `linuxSources` lists what a scene
   collection can contain; without it, loading a collection would drop its sources.
 - `scene-collections/`: default sources, overlays and webcams use the Linux source types.
+- `scene-collections/windows-to-linux.ts`: converts a Windows collection, always into a copy. The menu
+  of scene collections and the window to manage them offer it (`shared/openLinuxCopy.ts`).
 - `video.ts`, `editor.ts`, `windows.ts`: preview coordinates and scale work as on Windows.
 - `source.ts`: keys typed into browser sources are sent as X11 key symbols.
 - `settings.ts`, `virtual-webcam.ts`, `clipboard.ts`, `protocol-links.ts`, `highlighter/constants.ts`
@@ -26,7 +28,8 @@ Streamlabs publishes these for Windows and macOS only. `linux/build-engine.sh` b
 sources with the patches in `linux/patches/`:
 
 - **obs-studio**: Streamlabs' fork; load the OpenGL renderer on Linux, do not load plugins twice, fix a
-  crash when listing cameras, and let the muxer find its libraries.
+  crash when listing cameras, and let the muxer find its libraries. Fix a crash when an audio source is
+  removed or restarted while sound arrives, and show text in a similar font when its font file is missing.
 - **obs-studio-node** and **lib-streamlabs-ipc**: start and stop the engine, talk to it through named
   pipes, and show previews in X11 child windows (`x11-preview-window.cpp`), which follow the invisible
   border Electron adds to its windows.

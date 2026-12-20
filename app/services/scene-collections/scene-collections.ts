@@ -14,7 +14,7 @@ import { SceneFiltersNode } from './nodes/scene-filters';
 import path from 'path';
 import { parse } from './parse';
 import { Scene, ScenesService, TSceneNode } from 'services/scenes';
-import { SourcesService, TSourceType } from 'services/sources';
+import { linuxSources, SourcesService, TSourceType } from 'services/sources';
 import { E_AUDIO_CHANNELS } from 'services/audio';
 import { AppService } from 'services/app';
 import { RunInLoadingMode } from 'services/app/app-decorators';
@@ -55,6 +55,8 @@ import {
   SceneCollectionOperationalError,
 } from './errors';
 import { ENotificationType, NotificationsService } from 'services/notifications';
+import { convertCollectionToLinux, ILinuxConversionReport } from './windows-to-linux';
+import * as obs from '../../../obs-api';
 
 const uuid = window['require']('uuid/v4');
 
@@ -429,6 +431,60 @@ export class SceneCollectionsService extends Service implements ISceneCollection
     this.enableAutoSave();
 
     return collection.id;
+  }
+
+  /**
+   * Creates a copy of a Windows collection with Linux sources and switches to it.
+   * The original is not changed, so it keeps working on Windows.
+   */
+  @RunInLoadingMode()
+  async openAsLinuxCopy(id: string): Promise<void> {
+    const original = this.getCollection(id);
+    if (getOS() !== OS.Linux || original?.operatingSystem !== OS.Windows) return;
+
+    let converted: ReturnType<typeof convertCollectionToLinux>;
+    try {
+      converted = convertCollectionToLinux(this.stateService.readCollectionFile(id), {
+        sources: linuxSources,
+        filters: obs.FilterFactory.types(),
+      });
+    } catch (e: unknown) {
+      console.error(`Could not convert scene collection ${id}`, e);
+      remote.dialog.showMessageBox(Utils.getMainWindow(), {
+        title: 'Streamlabs Desktop',
+        type: 'error',
+        message: $t('This scene collection could not be converted. It was not changed.'),
+      });
+      return;
+    }
+
+    const newId = uuid();
+    const name = this.suggestName(`${original.name} (Linux)`);
+    this.stateService.writeDataToCollectionFile(newId, converted.data);
+    this.stateService.ADD_COLLECTION(newId, name, new Date().toISOString(), OS.Linux);
+    this.collectionAdded.next(this.getCollection(newId)!);
+
+    await this.load(newId);
+    await this.safeSync();
+    this.showLinuxCopyReport(name, converted.report);
+  }
+
+  private showLinuxCopyReport(name: string, report: ILinuxConversionReport) {
+    const details = [
+      [$t('Game Capture is not available, these show your whole display:'), report.gameCaptures],
+      [$t('Open the settings of these and select the device or window:'), report.needSelection],
+      [$t('Not available on Linux and left out:'), report.removed],
+    ] as const;
+
+    remote.dialog.showMessageBox(Utils.getMainWindow(), {
+      title: 'Streamlabs Desktop',
+      type: 'info',
+      message: $t('"%{name}" is ready. Your Windows scene collection was not changed.', { name }),
+      detail: details
+        .filter(([, names]) => names.length)
+        .map(([title, names]) => `${title}\n${names.map(n => `  • ${n}`).join('\n')}`)
+        .join('\n\n'),
+    });
   }
 
   /**

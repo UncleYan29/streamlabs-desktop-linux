@@ -7,6 +7,7 @@ import { ModalLayout } from 'components-react/shared/ModalLayout';
 import { Services } from 'components-react/service-provider';
 import { confirmAsync, promptAsync, alertAsync } from 'components-react/modals';
 import Scrollable from 'components-react/shared/Scrollable';
+import { canOpenAsLinuxCopy, openLinuxCopy } from 'components-react/shared/openLinuxCopy';
 import { $t } from 'services/i18n';
 import { $i } from 'services/utils';
 import { ISceneCollectionsManifestEntry } from 'services/scene-collections';
@@ -201,7 +202,10 @@ function CollectionNode(p: {
     if (p.collection.needsRename) rename();
   }
 
+  const convertible = canOpenAsLinuxCopy(p.collection);
+
   async function makeActive() {
+    if (convertible) return openLinuxCopy(p.collection);
     if (p.collection.operatingSystem !== getOS()) return;
     SceneCollectionsService.actions.load(p.collection.id);
   }
@@ -253,6 +257,11 @@ function CollectionNode(p: {
       </span>
       {p.recentlyUpdated && <span className={styles.whisper}>Updated {modified}</span>}
       <div className={styles.editIcons}>
+        {convertible && (
+          <Tooltip title={$t('Open as Linux copy')}>
+            <i className="fab fa-linux" onClick={() => openLinuxCopy(p.collection)} />
+          </Tooltip>
+        )}
         <Tooltip title={$t('Rename')}>
           <i className="icon-edit" onClick={rename} />
         </Tooltip>

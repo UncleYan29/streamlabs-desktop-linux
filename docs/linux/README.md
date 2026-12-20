@@ -40,7 +40,10 @@ Ubuntu's development packages, which are unpacked there and not installed.
 | `linux/test/app/run.sh linux/test/app/restart.js`  | Scenes after a restart, position of the preview                   |
 | `linux/test/app/run.sh linux/test/app/extras.js`   | NVENC, window capture, links, settings windows, engine crash      |
 
-The last two need the profile of the first: run all three with the same `PROFILE=<folder>`. Set
+`linux/test/app/collections.js` opens Windows scene collections as Linux copies. It can also try the
+real ones of a `SceneCollections` folder given as `COLLECTIONS`, which it only reads.
+
+`restart.js` and `extras.js` need the profile of `features.js`: run all three with the same `PROFILE=<folder>`. Set
 `APP=<path to the executable>` to check a packaged app; its windows then get no internet access,
 so that tests do not report usage to Streamlabs.
 
@@ -57,8 +60,11 @@ Linux version:
 
 **Different from Windows.**
 
-- Scene collections belong to the system they were made on. One from Windows is listed, but does not
-  open here, because its sources do not exist on Linux.
+- Scene collections belong to the system they were made on. Selecting one from Windows offers to open
+  a converted copy, and the original stays as it is. Game Capture becomes Display Capture, cameras,
+  windows and special audio devices have to be selected again, and what has no Linux version is left
+  out and listed. Images and videos come from the Streamlabs cloud backup; those that were never
+  backed up have to be selected again. Collections from macOS can't be opened.
 - Wayland sessions run the app through XWayland, where Display Capture cannot see the desktop. Use
   an X11 session, which is the default on Mint Cinnamon.
 - Virtual Webcam needs the `v4l2loopback` kernel module. Settings → Virtual Webcam shows the commands.
