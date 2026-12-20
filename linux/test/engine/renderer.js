@@ -55,6 +55,23 @@ async function main() {
   log('video devices:', JSON.stringify(obs.OBS_settings_getVideoDevices()));
   check('lists audio outputs', speakers.length > 0);
 
+  // Audio still arrives for a moment after a source is gone, which once crashed the engine.
+  // The first source keeps the connection to the sound server open.
+  const keeper = osn.InputFactory.create('pulse_output_capture', 'keeper', {});
+  for (let round = 0; round < 40; round++) {
+    const sources = [0, 1, 2, 3, 4, 5].map(i =>
+      osn.InputFactory.create(i % 2 ? 'pulse_input_capture' : 'pulse_output_capture', `audio-${round}-${i}`, {}),
+    );
+    await sleep(30 + round);
+    // A changed device restarts the stream
+    sources.slice(0, 3).forEach(source => source.update({ device_id: 'default' }));
+    sources.forEach(source => source.release());
+  }
+  await sleep(200);
+  check('audio sources can be removed while they record', keeper.name === 'keeper' && osn.InputFactory.types().length > 0);
+  keeper.release();
+  if (process.env.ONLY_AUDIO) return ipcRenderer.send('done', failures.length ? 1 : 0);
+
   const video = osn.VideoFactory.create();
   video.video = {
     fpsNum: 30, fpsDen: 1, baseWidth: 1280, baseHeight: 720, outputWidth: 1280, outputHeight: 720,
@@ -88,6 +105,11 @@ async function main() {
   obs.OBS_content_createDisplay(handle, 'preview', 0, false, video);
   obs.OBS_content_moveDisplay('preview', 20, 60);
   obs.OBS_content_resizeDisplay('preview', 960, 540);
+  const text = osn.InputFactory.create('text_ft2_source', 'text', {
+    text: 'Text', custom_font: 'missing.ttf', font: { face: 'Arial', size: 40, flags: 0 },
+  });
+  check('text without its font file is visible', await until(() => text.width > 0), `${text.width}x${text.height}`);
+  text.release();
   check('screen capture has a size', await until(() => screen.width > 0), `${screen.width}x${screen.height}`);
   let fps = 0;
   const rendering = await until(() => (fps = obs.OBS_API_getPerformanceStatistics().frameRate) > 25);

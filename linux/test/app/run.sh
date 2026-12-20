@@ -22,6 +22,10 @@ if [ -n "${APP:-}" ]; then
 else
   command=("$WORK/tools/electron/app/electron" "$(dirname "$LINUX_DIR")" --no-sandbox)
 fi
+if (exec 3<> "/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+  echo "Port $PORT is in use, maybe by an earlier test. Set PORT to another one." >&2
+  exit 1
+fi
 "${command[@]}" --remote-debugging-port="$PORT" > "$OUT/app.log" 2>&1 &
 app=$!
 stop_app() {
@@ -34,7 +38,16 @@ stop_app() {
   echo "The app did not exit within 10 s, killing it"
   kill -9 "$app" 2>/dev/null || true
 }
-trap stop_app EXIT
+# After an engine crash the app may have restarted itself, with the same arguments
+stop_restarted() {
+  local process
+  for process in $(pgrep -f -- "--remote-debugging-port=$PORT( |\$)"); do
+    case "$(readlink "/proc/$process/exe")" in
+      */streamlabs-desktop* | */electron) kill "$process" 2>/dev/null || true ;;
+    esac
+  done
+}
+trap "stop_app; stop_restarted" EXIT
 
 status=0
 env -u LD_LIBRARY_PATH OUT="$OUT" PORT="$PORT" APP_PID="$app" \

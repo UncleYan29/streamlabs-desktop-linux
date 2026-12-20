@@ -70,6 +70,20 @@ index 78ffdc486..f43490084 100644
  add_obs_plugin(obs-outputs)
  add_obs_plugin(
      obs-qsv11
+diff --git a/plugins/linux-pulseaudio/pulse-input.c b/plugins/linux-pulseaudio/pulse-input.c
+index 591446fe0..003ad79bf 100644
+--- a/plugins/linux-pulseaudio/pulse-input.c
++++ b/plugins/linux-pulseaudio/pulse-input.c
+@@ -390,6 +390,9 @@ static void pulse_stop_recording(struct pulse_data *data)
+ {
+ 	if (data->stream) {
+ 		pulse_lock();
++		/* Audio keeps arriving until the server confirms the disconnect, and
++		 * by then data may be gone or belong to the next stream. */
++		pa_stream_set_read_callback(data->stream, NULL, NULL);
+ 		pa_stream_disconnect(data->stream);
+ 		pa_stream_unref(data->stream);
+ 		data->stream = NULL;
 diff --git a/plugins/linux-v4l2/v4l2-input.c b/plugins/linux-v4l2/v4l2-input.c
 index 56e92b95c..656261ff8 100644
 --- a/plugins/linux-v4l2/v4l2-input.c
@@ -143,3 +157,19 @@ index 4150bf344..36d65e892 100644
  
  #include "common_utils.h"
  
+diff --git a/plugins/text-freetype2/text-freetype2.c b/plugins/text-freetype2/text-freetype2.c
+index b6ca9eaf7..cd580d004 100644
+--- a/plugins/text-freetype2/text-freetype2.c
++++ b/plugins/text-freetype2/text-freetype2.c
+@@ -317,7 +317,10 @@ static void ft2_video_tick(void *data, float seconds)
+ 
+ static bool init_font(struct ft2_source *srcdata, const char *custom_font)
+ {
+-	if (!custom_font || strcmp(custom_font, "") == 0) {
++	/* Fall back to the named font if the file is missing, or the text would be invisible */
++	const bool use_file = custom_font && *custom_font && os_file_exists(custom_font);
++
++	if (!use_file) {
+ 		FT_Long index;
+ 		const char *path = get_font_path(srcdata->font_name,
+ 						 srcdata->font_size,
