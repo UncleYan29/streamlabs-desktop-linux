@@ -277,7 +277,7 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
         { id, select: false, display },
       );
     } else if (obj.content instanceof GameCaptureNode) {
-      if (getOS() === OS.Windows) {
+      if (getOS() !== OS.Mac) {
         sceneItem = context.scene.createAndAddSource(
           obj.name,
           'game_capture',
@@ -290,7 +290,7 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
         obj.scaleX *= obj.content.data.width / this.videoSettingsService.baseWidth;
         obj.scaleY *= obj.content.data.height / this.videoSettingsService.baseHeight;
       } else {
-        // We will not load this source at all on mac and linux
+        // We will not load this source at all on mac
         return;
       }
     } else if (obj.content instanceof TextNode) {

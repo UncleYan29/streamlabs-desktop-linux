@@ -25,6 +25,75 @@ function check(name, ok, detail = '') {
   if (!ok) failures.push(name);
 }
 
+function createVideo(osn) {
+  const video = osn.VideoFactory.create();
+  video.video = {
+    fpsNum: 30, fpsDen: 1, baseWidth: 1280, baseHeight: 720, outputWidth: 1280, outputHeight: 720,
+    outputFormat: 2 /* NV12 */, colorspace: 2 /* CS709 */, range: 1 /* Partial */,
+    scaleType: 3 /* Bilinear */, fpsType: 2 /* Fractional */,
+  };
+  return video;
+}
+
+/** See devices.sh */
+async function checkDevices(osn) {
+  const pactl = (...args) =>
+    new Promise((resolve, reject) =>
+      execFile('pactl', args, (error, out) => (error ? reject(error) : resolve(out))),
+    );
+  // Which device a source records, by the name of its stream
+  const recorded = async name => {
+    const sources = (await pactl('list', 'short', 'sources')).split('\n').map(l => l.split('\t'));
+    const streams = (await pactl('list', 'source-outputs')).split(/Source Output #/);
+    const stream = streams.find(s => s.includes(`media.name = "${name}"`));
+    const id = /Source: (\d+)/.exec(stream || '');
+    return id ? (sources.find(s => s[0] === id[1]) || [])[1] : undefined;
+  };
+  const checkRecorded = async (what, name, device) => {
+    let found;
+    const ok = await until(async () => (found = await recorded(name).catch(() => undefined)) === device, 12000);
+    check(what, ok, `${found}`);
+  };
+
+  createVideo(osn); // sources look for changes while there is video
+  const desktop = osn.InputFactory.create('pulse_output_capture', 'desktop audio', {});
+  const chosen = osn.InputFactory.create('pulse_output_capture', 'chosen', { device_id: 'headset.monitor' });
+  const mic = osn.InputFactory.create('pulse_input_capture', 'mic', {});
+  await checkRecorded('desktop audio records the default device', 'desktop audio', 'speakers.monitor');
+  await checkRecorded('a chosen device is recorded', 'chosen', 'headset.monitor');
+  await checkRecorded('the microphone is recorded', 'mic', 'mic');
+
+  await pactl('set-default-sink', 'headset');
+  await checkRecorded('desktop audio follows the default device', 'desktop audio', 'headset.monitor');
+
+  const modules = (await pactl('list', 'short', 'modules')).split('\n');
+  const headset = modules.find(m => m.includes('sink_name=headset'));
+  await pactl('unload-module', headset.split('\t')[0]);
+  await checkRecorded('desktop audio survives losing its device', 'desktop audio', 'speakers.monitor');
+  await pactl('load-module', 'module-null-sink', 'sink_name=headset');
+  await checkRecorded('a chosen device is used again when it is back', 'chosen', 'headset.monitor');
+
+  // The server restarts with the devices of the pulse modules gone
+  const folder = process.env.PRIVATE_SERVER;
+  const server = fs.readdirSync('/proc').find(entry => {
+    try {
+      return (
+        fs.readFileSync(`/proc/${entry}/comm`, 'utf8').trim() === 'pipewire-pulse' &&
+        fs.readFileSync(`/proc/${entry}/environ`, 'utf8').includes(`XDG_RUNTIME_DIR=${folder}`)
+      );
+    } catch (e) {
+      return false;
+    }
+  });
+  process.kill(Number(server));
+  await until(() => pactl('info').then(() => false, () => true), 5000);
+  await until(() => pactl('info').then(() => true, () => false), 10000);
+  await pactl('load-module', 'module-null-sink', 'sink_name=speakers');
+  await pactl('set-default-sink', 'speakers');
+  await checkRecorded('desktop audio returns after the sound server restarted', 'desktop audio', 'speakers.monitor');
+  [desktop, chosen, mic].forEach(source => source.release());
+}
+
 async function main() {
   const osn = require(osnDir);
   const obs = osn.NodeObs;
@@ -70,14 +139,10 @@ async function main() {
   await sleep(200);
   check('audio sources can be removed while they record', keeper.name === 'keeper' && osn.InputFactory.types().length > 0);
   keeper.release();
+  if (process.env.PRIVATE_SERVER) await checkDevices(osn);
   if (process.env.ONLY_AUDIO) return ipcRenderer.send('done', failures.length ? 1 : 0);
 
-  const video = osn.VideoFactory.create();
-  video.video = {
-    fpsNum: 30, fpsDen: 1, baseWidth: 1280, baseHeight: 720, outputWidth: 1280, outputHeight: 720,
-    outputFormat: 2 /* NV12 */, colorspace: 2 /* CS709 */, range: 1 /* Partial */,
-    scaleType: 3 /* Bilinear */, fpsType: 2 /* Fractional */,
-  };
+  const video = createVideo(osn);
 
   const scene = osn.SceneFactory.create('test-scene');
   const colour = osn.InputFactory.create('color_source', 'colour', { color: 0xff2080ff, width: 1280, height: 720 });

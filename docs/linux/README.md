@@ -35,8 +35,11 @@ Ubuntu's development packages, which are unpacked there and not installed.
 | Script                                             | What it checks                                                    |
 | -------------------------------------------------- | ----------------------------------------------------------------- |
 | `linux/test/engine/run.sh`                         | The engine alone: devices, capture, preview, recording            |
+| `linux/test/engine/devices.sh`                     | Audio devices that change or go away, on a private sound server   |
 | `linux/test/hotkeys/run.sh`                        | Global hotkeys, on a private X server                             |
 | `linux/test/app/run.sh linux/test/app/features.js` | Sources, recording, streaming to a server on this machine, saving |
+| `linux/test/app/run.sh linux/test/app/capture.js`  | Game Capture in all its modes, devices in the audio settings      |
+| `linux/test/app/run.sh linux/test/app/sweep.js`    | Opens every settings page and every source, lists all errors      |
 | `linux/test/app/run.sh linux/test/app/restart.js`  | Scenes after a restart, position of the preview                   |
 | `linux/test/app/run.sh linux/test/app/extras.js`   | NVENC, window capture, links, settings windows, engine crash      |
 
@@ -52,23 +55,26 @@ so that tests do not report usage to Streamlabs.
 **Not available.** The code is still there, but these need Windows or macOS components that have no
 Linux version:
 
-- Game Capture and the in-game overlay. Use Display Capture or Window Capture for games.
+- The in-game overlay
 - AI Highlighter, Replay, Streamlabs Vision and Reactive Sources, the AI avatar
 - Collab Cam, NDI, WHIP, VST plugins, Spout, OpenVR, audio capture of a single application
 - Motion and Shuffle transitions, the color picker for the whole screen, Logitech G HUB
-- Importing overlays skips their Game Capture sources, as on macOS
 
 **Different from Windows.**
 
+- Game Capture captures the window of the game and adds nothing to the game itself. In automatic mode
+  it finds games started by Steam, Lutris or Heroic, Windows games on Streamlabs' list, and fullscreen
+  Windows programs. Choose others as a specific window. A minimized game cannot be captured. On NVIDIA
+  cards a window can only be captured by one source at a time.
 - Scene collections belong to the system they were made on. Selecting one from Windows offers to open
-  a converted copy, and the original stays as it is. Game Capture becomes Display Capture, cameras,
+  a converted copy, and the original stays as it is. Cameras,
   windows and special audio devices have to be selected again, and what has no Linux version is left
   out and listed. Images and videos come from the Streamlabs cloud backup; those that were never
   backed up have to be selected again. Collections from macOS can't be opened.
 - Wayland sessions run the app through XWayland, where Display Capture cannot see the desktop. Use
   an X11 session, which is the default on Mint Cinnamon.
 - Virtual Webcam needs the `v4l2loopback` kernel module. Settings → Virtual Webcam shows the commands.
-- VLC sources need `libvlc5`, Blackmagic devices need Blackmagic's driver.
+- VLC sources need `libvlc5`, which is installed with the package by default. Blackmagic devices need Blackmagic's driver.
 - The text labels of Linux-only sources are in English.
 - Crash reports are not sent anywhere. Usage statistics are sent to Streamlabs, as on Windows.
 

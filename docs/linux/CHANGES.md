@@ -17,6 +17,9 @@ keep their branches. The commits on `linux-port` follow the same order as this l
 - `source.ts`: keys typed into browser sources are sent as X11 key symbols.
 - `settings.ts`, `virtual-webcam.ts`, `clipboard.ts`, `protocol-links.ts`, `highlighter/constants.ts`
   and components: the Linux counterpart of each Windows or macOS case.
+- `settings.ts`: the audio settings show the default device of sources that never chose one.
+- `SourceSelector.tsx`, `scene.ts`: no errors while a source is added or removed. `Main.tsx`: ignores
+  dropped things that are not files.
 - `shared/Tooltip.m.less` was `ToolTip.m.less`. Linux distinguishes upper and lower case.
 - `main.js`: runs on X11, does not start the updater, does not register `slobs://` (the package does)
   and does not send crash reports to Streamlabs. `app.ts` does not either.
@@ -30,6 +33,9 @@ sources with the patches in `linux/patches/`:
 - **obs-studio**: Streamlabs' fork; load the OpenGL renderer on Linux, do not load plugins twice, fix a
   crash when listing cameras, and let the muxer find its libraries. Fix a crash when an audio source is
   removed or restarted while sound arrives, and show text in a similar font when its font file is missing.
+  Add Game Capture for X11 (`linux-capture/game-capture.c`), with the settings of the Windows source.
+  Audio sources follow the default device, and return after their device or the sound server does.
+  Cameras: use the first one by default, and wait quietly when there is none.
 - **obs-studio-node** and **lib-streamlabs-ipc**: start and stop the engine, talk to it through named
   pipes, and show previews in X11 child windows (`x11-preview-window.cpp`), which follow the invisible
   border Electron adds to its windows.

@@ -149,6 +149,7 @@ export const linuxSources: TSourceType[] = [
   'ffmpeg_source',
   'text_ft2_source',
   'scene',
+  'game_capture',
   'xshm_input',
   'xcomposite_input',
   'v4l2_input',

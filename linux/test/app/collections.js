@@ -198,7 +198,6 @@ module.exports = async ({ worker, main, until }) => {
     if (test === tests[0]) {
       console.log(' ', result.sources.join('\n  '));
       assert.deepStrictEqual(result.report, {
-        gameCaptures: ['Game'],
         needSelection: ['Window', 'Cam', 'Mic/Aux'],
         removed: ['Color: nv_background_blur_filter', 'NDI'],
       });
@@ -208,6 +207,7 @@ module.exports = async ({ worker, main, until }) => {
         source('Color').filters.items.map(f => f.type),
         ['color_filter', 'chroma_key_filter'],
       );
+      assert.strictEqual(source('Game').type, 'game_capture');
       assert.strictEqual(source('Mic/Aux').filters.items[0].settings.method, 'rnnoise');
       assert.strictEqual(source('Text').settings.color1, 0x7fff00ff);
       assert.strictEqual(root.transitions.transitions[0].type, 'fade_transition');

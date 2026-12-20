@@ -62,8 +62,8 @@ Section: video
 Priority: optional
 Homepage: https://github.com/streamlabs/desktop
 Depends: $(printf '%s, ' "${depends[@]}" | sed 's/, $//')
-Recommends: ffmpeg
-Suggests: v4l2loopback-dkms, libvlc5
+Recommends: ffmpeg, libvlc5, vlc-plugin-base
+Suggests: v4l2loopback-dkms
 Description: Streaming and recording software (unofficial Linux port)
  Streamlabs Desktop with its OBS engine, built natively for Linux Mint 22 and
  Ubuntu 24.04 on X11. Scenes, screen, window, camera and audio capture,

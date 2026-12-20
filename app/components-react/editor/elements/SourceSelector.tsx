@@ -116,7 +116,12 @@ class SourceSelectorController {
   get nodeData(): ISourceMetadata[] {
     // The active scene can briefly be unresolvable while state syncs between windows
     if (!this.scenesService.views.activeScene) return [];
-    return this.scene.getSourceSelectorNodes().map(node => {
+    // Sources can be missing for a moment while state syncs between windows
+    const { sources } = this.sourcesService.state;
+    const nodes = this.scene
+      .getSourceSelectorNodes()
+      .filter(node => !isItem(node) || sources[node.sourceId]);
+    return nodes.map(node => {
       const itemsForNode = this.scene.getItemsForNode(node.id);
       const toggleAll = !!this.dualOutputService.views.sceneNodeMaps[this.scene.id];
 
@@ -125,7 +130,7 @@ class SourceSelectorController {
       const isStreamVisible = itemsForNode.every(i => i.streamVisible);
       const isGuestCamActive = itemsForNode.some(i => {
         return (
-          this.sourcesService.state.sources[i.sourceId].type === 'mediasoupconnector' &&
+          sources[i.sourceId]?.type === 'mediasoupconnector' &&
           !!this.guestCamService.views.getGuestBySourceId(i.sourceId)
         );
       });

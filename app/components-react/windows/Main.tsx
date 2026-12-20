@@ -150,7 +150,12 @@ export default function Main() {
 
       const droppedFiles: string[] = [];
       let fi = fileList.length;
-      while (fi--) droppedFiles.push(webUtils.getPathForFile(fileList.item(fi)!));
+      while (fi--) {
+        // Things dragged from web pages have no path
+        const file = webUtils.getPathForFile(fileList.item(fi)!);
+        if (file) droppedFiles.push(file);
+      }
+      if (droppedFiles.length < 1) return;
 
       const isDir =
         droppedFiles.length === 1 &&

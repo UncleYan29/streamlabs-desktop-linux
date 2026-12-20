@@ -1367,10 +1367,10 @@ index 5cdde68c..50907f32 100644
  class UtilObjCInt;
 diff --git a/obs-studio-server/source/x11-preview-window.cpp b/obs-studio-server/source/x11-preview-window.cpp
 new file mode 100644
-index 00000000..45c360b2
+index 00000000..e6d0fc97
 --- /dev/null
 +++ b/obs-studio-server/source/x11-preview-window.cpp
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,177 @@
 +#include "x11-preview-window.hpp"
 +
 +#include <X11/Xatom.h>
@@ -1514,7 +1514,12 @@ index 00000000..45c360b2
 +	if (m_stopEvent >= 0)
 +		close(m_stopEvent);
 +
++	// The window goes away together with its parent, which can be closed before the preview
++	XSync(g_display, False);
++	XErrorHandler previous = XSetErrorHandler([](Display *, XErrorEvent *) { return 0; });
 +	XDestroyWindow(g_display, m_window);
++	XSync(g_display, False);
++	XSetErrorHandler(previous);
 +	XFreeColormap(g_display, m_colormap);
 +	XSync(g_display, False);
 +}

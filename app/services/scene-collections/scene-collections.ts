@@ -471,7 +471,6 @@ export class SceneCollectionsService extends Service implements ISceneCollection
 
   private showLinuxCopyReport(name: string, report: ILinuxConversionReport) {
     const details = [
-      [$t('Game Capture is not available, these show your whole display:'), report.gameCaptures],
       [$t('Open the settings of these and select the device or window:'), report.needSelection],
       [$t('Not available on Linux and left out:'), report.removed],
     ] as const;
@@ -1589,13 +1588,8 @@ export class SceneCollectionsService extends Service implements ISceneCollection
       return;
     }
 
-    if (getOS() === OS.Linux) {
-      // There is no game capture on Linux, capture the display instead
-      scene.createAndAddSource('Display Capture', 'xshm_input', {}, { display: 'horizontal' });
-    } else {
-      // add game capture source
-      scene.createAndAddSource('Game Capture', 'game_capture', {}, { display: 'horizontal' });
-    }
+    // add game capture source
+    scene.createAndAddSource('Game Capture', 'game_capture', {}, { display: 'horizontal' });
 
     // add webcam source
     const type = byOS({

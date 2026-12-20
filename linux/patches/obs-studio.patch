@@ -70,11 +70,1184 @@ index 78ffdc486..f43490084 100644
  add_obs_plugin(obs-outputs)
  add_obs_plugin(
      obs-qsv11
+diff --git a/plugins/linux-capture/CMakeLists.txt b/plugins/linux-capture/CMakeLists.txt
+index 5a504c0e4..7169c8d39 100644
+--- a/plugins/linux-capture/CMakeLists.txt
++++ b/plugins/linux-capture/CMakeLists.txt
+@@ -13,6 +13,7 @@ add_library(OBS::capture ALIAS linux-capture)
+ target_sources(
+   linux-capture
+   PRIVATE
++    game-capture.c
+     linux-capture.c
+     xcomposite-input.c
+     xcomposite-input.h
+diff --git a/plugins/linux-capture/data/locale/en-US.ini b/plugins/linux-capture/data/locale/en-US.ini
+index ab8a00eff..39e08ccf1 100644
+--- a/plugins/linux-capture/data/locale/en-US.ini
++++ b/plugins/linux-capture/data/locale/en-US.ini
+@@ -14,3 +14,19 @@ ExcludeAlpha="Use alpha-less texture format (Mesa workaround)"
+ SelectAWindow="[Select a window to capture]"
+ SelectADisplay="[Select a display to capture]"
+ UnknownWindow="[Unknown window]"
++GameCapture="Game Capture"
++GameCapture.Mode="Mode"
++GameCapture.AutoCapture="Auto"
++GameCapture.AnyFullscreen="Capture any fullscreen application"
++GameCapture.CaptureWindow="Capture specific window"
++GameCapture.UseHotkey="Capture foreground window with hotkey"
++GameCapture.HotkeyStart="Capture foreground window"
++GameCapture.HotkeyStop="Deactivate capture"
++GameCapture.Priority="Window Match Priority"
++GameCapture.Priority.Title="Match title"
++GameCapture.Priority.Class="Match class"
++GameCapture.Priority.Exe="Match executable"
++GameCapture.OwnPlaceholder="Customize placeholder"
++GameCapture.PlaceholderImage="Placeholder Image"
++GameCapture.AllowTransparency="Allow Transparency"
++GameCapture.Searching="Looking for a game to capture"
+diff --git a/plugins/linux-capture/game-capture.c b/plugins/linux-capture/game-capture.c
+new file mode 100644
+index 000000000..c5027dc4e
+--- /dev/null
++++ b/plugins/linux-capture/game-capture.c
+@@ -0,0 +1,951 @@
++/*
++Copyright (C) 2026 Streamlabs Desktop Linux port
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 2 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++
++You should have received a copy of the GNU General Public License
++along with this program.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++/*
++ * Game capture for X11. Has the id, settings and hotkeys of the Windows source.
++ *
++ * Nothing is injected into the game: this finds the game's window, and a private
++ * window capture source captures it. The search runs in its own thread, since it
++ * asks the X server about every window.
++ */
++
++#include <obs-module.h>
++#include <graphics/image-file.h>
++#include <util/darray.h>
++#include <util/dstr.h>
++#include <util/platform.h>
++#include <util/threading.h>
++
++#include <fcntl.h>
++#include <limits.h>
++#include <unistd.h>
++
++#include "xcomposite-input.h"
++#include "xhelpers.h"
++
++#define SETTING_MODE "capture_mode"
++#define SETTING_WINDOW "window"
++#define SETTING_PRIORITY "priority"
++#define SETTING_CURSOR "capture_cursor"
++#define SETTING_TRANSPARENCY "allow_transparency"
++#define SETTING_RULES "auto_capture_rules_path"
++#define SETTING_PLACEHOLDER_IMAGE "auto_placeholder_image"
++#define SETTING_PLACEHOLDER_TEXT "auto_placeholder_message"
++#define SETTING_USE_OWN_PLACEHOLDER "user_placeholder_use"
++#define SETTING_OWN_PLACEHOLDER "user_placeholder_image"
++#define SETTING_WIDTH "default_width"
++#define SETTING_HEIGHT "default_height"
++#define SETTING_ANY_FULLSCREEN "capture_any_fullscreen" /* before there were modes */
++
++#define SEARCH_INTERVAL_MS 1000
++#define PLACEHOLDER_FONT_SIZE 96
++
++#define info(format, ...) blog(LOG_INFO, "[game-capture: '%s'] " format, obs_source_get_name(gc->source), ##__VA_ARGS__)
++
++enum capture_mode { MODE_AUTO, MODE_ANY_FULLSCREEN, MODE_WINDOW, MODE_HOTKEY };
++static const char *mode_names[] = {"auto", "any_fullscreen", "window", "hotkey"};
++
++/* Same values as on Windows */
++enum window_priority { PRIORITY_CLASS, PRIORITY_TITLE, PRIORITY_EXE };
++
++struct rule {
++	char *exe;
++	char *class;
++	char *title;
++	bool ignore;
++};
++
++struct window {
++	xcb_window_t id;
++	struct dstr title;
++	struct dstr class;
++	struct dstr exe;
++	uint32_t pid;
++	bool viewable;
++	bool fullscreen;
++};
++typedef DARRAY(struct window) window_list_t;
++
++struct game_capture {
++	obs_source_t *source;
++	obs_source_t *capture; /* window capture */
++	obs_source_t *text;
++
++	/* Graphics thread only */
++	gs_image_file_t placeholder;
++
++	pthread_t thread;
++	bool thread_started;
++	os_event_t *wake;
++	volatile bool stop;
++	volatile bool use_active_window; /* hotkeys */
++	volatile bool release_window;
++
++	pthread_mutex_t mutex; /* protects everything below */
++	enum capture_mode mode;
++	enum window_priority priority;
++	char *title;
++	char *class;
++	char *exe;
++	char *rules_path;
++	DARRAY(struct rule) rules;
++	char *placeholder_path;
++	bool reload_placeholder;
++	uint32_t width;
++	uint32_t height;
++	bool configured;
++
++	/* Search thread only */
++	xcb_window_t target;
++};
++
++static struct {
++	xcb_atom_t active_window, stacking, pid, state, fullscreen, type, desktop, dock;
++} atoms;
++
++/* ------------------------------------------------------------------------- */
++/* Windows */
++
++static bool starts_with(const char *str, const char *prefix)
++{
++	return str && astrcmpi_n(str, prefix, strlen(prefix)) == 0;
++}
++
++static bool ends_with(const char *str, const char *suffix)
++{
++	const size_t len = str ? strlen(str) : 0, suffix_len = strlen(suffix);
++	return len >= suffix_len && astrcmpi(str + len - suffix_len, suffix) == 0;
++}
++
++static bool same(const char *a, const char *b)
++{
++	return a && b && *a && astrcmpi(a, b) == 0;
++}
++
++static void window_free(struct window *w)
++{
++	dstr_free(&w->title);
++	dstr_free(&w->class);
++	dstr_free(&w->exe);
++}
++
++static void windows_free(window_list_t *windows)
++{
++	for (size_t i = 0; i < windows->num; i++)
++		window_free(&windows->array[i]);
++	da_free(*windows);
++}
++
++static uint32_t get_number(xcb_window_t win, xcb_atom_t atom)
++{
++	uint32_t value = 0;
++	xcb_get_property_reply_t *reply = xcomp_property_sync(xcomp_connection(), win, atom);
++	if (reply && xcb_get_property_value_length(reply) >= (int)sizeof(value))
++		value = *(uint32_t *)xcb_get_property_value(reply);
++	free(reply);
++	return value;
++}
++
++static bool has_atom(xcb_window_t win, xcb_atom_t property, xcb_atom_t wanted)
++{
++	bool found = false;
++	xcb_get_property_reply_t *reply = xcomp_property_sync(xcomp_connection(), win, property);
++	if (reply) {
++		const xcb_atom_t *values = xcb_get_property_value(reply);
++		const size_t num = xcb_get_property_value_length(reply) / sizeof(*values);
++		for (size_t i = 0; i < num && !found; i++)
++			found = values[i] == wanted;
++	}
++	free(reply);
++	return found;
++}
++
++/* Borderless windows can fill a monitor without asking for the fullscreen state */
++static bool covers_monitor(xcb_window_t win)
++{
++	xcb_connection_t *conn = xcomp_connection();
++	bool covers = false;
++
++	xcb_get_geometry_reply_t *geo = xcb_get_geometry_reply(conn, xcb_get_geometry_unchecked(conn, win), NULL);
++	if (!geo)
++		return false;
++	xcb_translate_coordinates_reply_t *pos = xcb_translate_coordinates_reply(
++		conn, xcb_translate_coordinates_unchecked(conn, win, geo->root, 0, 0), NULL);
++
++	if (pos && xinerama_is_active(conn)) {
++		const int screens = xinerama_screen_count(conn);
++		for (int i = 0; i < screens && !covers; i++) {
++			int_fast32_t x, y, w, h;
++			if (xinerama_screen_geo(conn, i, &x, &y, &w, &h) < 0)
++				continue;
++			covers = pos->dst_x == x && pos->dst_y == y && geo->width == w && geo->height == h;
++		}
++	}
++	free(pos);
++	free(geo);
++	return covers;
++}
++
++static size_t read_proc(uint32_t pid, const char *name, char *buffer, size_t size)
++{
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/%u/%s", pid, name);
++	const int file = open(path, O_RDONLY | O_CLOEXEC);
++	if (file < 0)
++		return 0;
++
++	size_t total = 0;
++	ssize_t got;
++	while (total < size - 1 && (got = read(file, buffer + total, size - 1 - total)) > 0)
++		total += got;
++	close(file);
++	buffer[total] = 0;
++	return total;
++}
++
++static bool get_program_path(uint32_t pid, char *buffer, size_t size)
++{
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/%u/exe", pid);
++	const ssize_t len = readlink(path, buffer, size - 1);
++	buffer[len > 0 ? len : 0] = 0;
++	return len > 0;
++}
++
++/* The name of the program. For Wine and Proton that of the Windows program. */
++static void get_exe(struct window *w)
++{
++	if (ends_with(w->class.array, ".exe")) {
++		dstr_copy_dstr(&w->exe, &w->class);
++		return;
++	}
++	if (!w->pid)
++		return;
++
++	char buffer[PATH_MAX];
++	if (read_proc(w->pid, "cmdline", buffer, sizeof(buffer)) && ends_with(buffer, ".exe")) {
++		const char *name = buffer;
++		for (const char *c = buffer; *c; c++) {
++			if (*c == '/' || *c == '\\')
++				name = c + 1;
++		}
++		dstr_copy(&w->exe, name);
++		return;
++	}
++
++	if (get_program_path(w->pid, buffer, sizeof(buffer))) {
++		const char *name = strrchr(buffer, '/');
++		dstr_copy(&w->exe, name ? name + 1 : buffer);
++	}
++}
++
++/* The engine is started by one of the processes of the app, not always by the one with the windows */
++static bool is_own_window(const struct window *w)
++{
++	char own[PATH_MAX], other[PATH_MAX];
++	return w->pid && get_program_path(getppid(), own, sizeof(own)) &&
++	       get_program_path(w->pid, other, sizeof(other)) && strcmp(own, other) == 0;
++}
++
++/* All windows a user could mean, the topmost first */
++static void get_windows(window_list_t *windows)
++{
++	xcb_connection_t *conn = xcomp_connection();
++	const xcb_window_t root = DefaultRootWindow(xcomp_display());
++	DARRAY(xcb_window_t) ids;
++	da_init(ids);
++
++	xcb_get_property_reply_t *stacking = xcomp_property_sync(conn, root, atoms.stacking);
++	if (stacking) {
++		da_push_back_array(ids, (xcb_window_t *)xcb_get_property_value(stacking),
++				   xcb_get_property_value_length(stacking) / sizeof(xcb_window_t));
++		free(stacking);
++	} else {
++		ids.da = xcomp_top_level_windows(conn);
++	}
++
++	for (size_t i = ids.num; i > 0; i--) {
++		struct window w = {.id = ids.array[i - 1]};
++		w.pid = get_number(w.id, atoms.pid);
++		if (is_own_window(&w) || has_atom(w.id, atoms.type, atoms.desktop) ||
++		    has_atom(w.id, atoms.type, atoms.dock))
++			continue;
++
++		w.viewable = xcomp_window_exists(conn, w.id);
++		w.fullscreen = w.viewable && (has_atom(w.id, atoms.state, atoms.fullscreen) || covers_monitor(w.id));
++		w.title = xcomp_window_name(conn, xcomp_display(), w.id);
++		w.class = xcomp_window_class(conn, w.id);
++		if (dstr_cmp(&w.class, "unknown") == 0)
++			dstr_free(&w.class);
++		get_exe(&w);
++		da_push_back(*windows, &w);
++	}
++	da_free(ids);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Which windows are games */
++
++static bool has_game_environment(uint32_t pid)
++{
++	static const char *names[] = {"SteamAppId=", "SteamGameId=", "LUTRIS_GAME_UUID=", "HEROIC_APP_NAME="};
++	const size_t size = 256 * 1024;
++	char *env = bmalloc(size);
++	const size_t len = pid ? read_proc(pid, "environ", env, size) : 0;
++	bool found = false;
++
++	for (size_t pos = 0; pos < len && !found; pos += strlen(env + pos) + 1) {
++		for (size_t i = 0; i < sizeof(names) / sizeof(*names) && !found; i++) {
++			const size_t name_len = strlen(names[i]);
++			const char *value = env + pos + name_len;
++			found = strncmp(env + pos, names[i], name_len) == 0 && *value && strcmp(value, "0") != 0;
++		}
++	}
++	bfree(env);
++	return found;
++}
++
++/* Programs a game can start, which then look like they belong to it */
++static bool is_helper(const struct window *w)
++{
++	static const char *names[] = {"steam",    "steamwebhelper", "firefox",      "firefox-bin", "chrome",  "chromium",
++				      "brave",    "opera",          "vivaldi-bin",  "msedge",      "lutris",  "heroic",
++				      "zenity",   "yad",            "explorer.exe", "xterm",       "kdialog", "winecfg.exe"};
++	for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
++		if (same(w->exe.array, names[i]))
++			return true;
++	}
++	return false;
++}
++
++static bool matches_rule(const struct window *w, const struct rule *rule)
++{
++	/* Wine does not tell the class of a window, so only rules without one can be checked
++	 * in full. Programs are still recognized by their name. */
++	if (rule->ignore && *rule->class && !same(w->class.array, rule->class))
++		return false;
++	if (*rule->exe)
++		return same(w->exe.array, rule->exe);
++	return *rule->title && same(w->title.array, rule->title);
++}
++
++static bool is_game(struct game_capture *gc, const struct window *w)
++{
++	if (is_helper(w))
++		return false;
++
++	bool listed = false;
++	for (size_t i = 0; i < gc->rules.num; i++) {
++		if (!matches_rule(w, &gc->rules.array[i]))
++			continue;
++		if (gc->rules.array[i].ignore)
++			return false;
++		listed = true;
++	}
++
++	return listed || starts_with(w->class.array, "steam_app_") || same(w->class.array, "gamescope") ||
++	       starts_with(w->class.array, "minecraft") || (w->fullscreen && ends_with(w->exe.array, ".exe")) ||
++	       has_game_environment(w->pid);
++}
++
++static void free_rules(struct game_capture *gc)
++{
++	for (size_t i = 0; i < gc->rules.num; i++) {
++		bfree(gc->rules.array[i].exe);
++		bfree(gc->rules.array[i].class);
++		bfree(gc->rules.array[i].title);
++	}
++	da_free(gc->rules);
++}
++
++static void load_rules(struct game_capture *gc)
++{
++	free_rules(gc);
++	char *list = *gc->rules_path ? os_quick_read_utf8_file(gc->rules_path) : NULL;
++	if (!list)
++		return;
++
++	struct dstr json = {0};
++	dstr_printf(&json, "{\"rules\":%s}", list);
++	obs_data_t *data = obs_data_create_from_json(json.array);
++	obs_data_array_t *rules = obs_data_get_array(data, "rules");
++	const size_t count = obs_data_array_count(rules);
++
++	for (size_t i = 0; i < count; i++) {
++		obs_data_t *item = obs_data_array_item(rules, i);
++		struct rule rule = {
++			.exe = bstrdup(obs_data_get_string(item, "exe")),
++			.class = bstrdup(obs_data_get_string(item, "class")),
++			.title = bstrdup(obs_data_get_string(item, "title")),
++			.ignore = strcmp(obs_data_get_string(item, "type"), "ignore") == 0,
++		};
++		da_push_back(gc->rules, &rule);
++		obs_data_release(item);
++	}
++
++	obs_data_array_release(rules);
++	obs_data_release(data);
++	dstr_free(&json);
++	bfree(list);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Search */
++
++static int rate_selected(struct game_capture *gc, const struct window *w)
++{
++	const bool title = same(w->title.array, gc->title);
++	const bool class = same(w->class.array, gc->class);
++	const bool exe = same(w->exe.array, gc->exe);
++
++	/* Some windows tell only their title */
++	if ((gc->priority == PRIORITY_TITLE && *gc->title && !title) ||
++	    (gc->priority == PRIORITY_CLASS && *gc->class && !class) ||
++	    (gc->priority == PRIORITY_EXE && *gc->exe && !exe))
++		return 0;
++	if (!*gc->exe && !*gc->class && !title)
++		return 0;
++	return 2 * (title + class + exe);
++}
++
++static const struct window *find_target(struct game_capture *gc, const window_list_t *windows, xcb_window_t active)
++{
++	const struct window *best = NULL;
++	int best_rating = 0;
++
++	for (size_t i = 0; i < windows->num; i++) {
++		const struct window *w = &windows->array[i];
++		const bool current = w->id == gc->target;
++		int rating = 0;
++
++		switch (gc->mode) {
++		case MODE_AUTO:
++			/* A minimized game stays selected until there is another one */
++			if (!w->viewable)
++				rating = current;
++			else if (is_game(gc, w))
++				rating = 2 + 8 * w->fullscreen + 4 * (w->id == active) + current;
++			break;
++		case MODE_ANY_FULLSCREEN:
++			rating = w->id == active && w->fullscreen ? 2 : current;
++			break;
++		case MODE_WINDOW:
++			rating = rate_selected(gc, w);
++			if (rating)
++				rating += current;
++			break;
++		case MODE_HOTKEY:
++			rating = current;
++			break;
++		}
++		if (rating > best_rating) {
++			best_rating = rating;
++			best = w;
++		}
++	}
++	return best;
++}
++
++static void set_target(struct game_capture *gc, const struct window *w)
++{
++	const xcb_window_t id = w ? w->id : 0;
++	if (id == gc->target)
++		return;
++	gc->target = id;
++
++	struct dstr value = {0};
++	if (w) {
++		dstr_printf(&value, "%u\r\n%s\r\n%s", id, w->title.array ? w->title.array : "",
++			    w->class.array ? w->class.array : "");
++		info("capturing '%s' (%s, %s)", w->title.array ? w->title.array : "",
++		     w->class.array ? w->class.array : "no class", w->exe.array ? w->exe.array : "unknown program");
++	} else {
++		info("the window is gone");
++	}
++	obs_data_t *settings = obs_data_create();
++	obs_data_set_string(settings, "capture_window", value.array ? value.array : "");
++	obs_source_update(gc->capture, settings);
++	obs_data_release(settings);
++	dstr_free(&value);
++}
++
++static void search(struct game_capture *gc)
++{
++	const xcb_window_t root = DefaultRootWindow(xcomp_display());
++	const xcb_window_t active = get_number(root, atoms.active_window);
++	window_list_t windows;
++	da_init(windows);
++	get_windows(&windows);
++
++	pthread_mutex_lock(&gc->mutex);
++	if (gc->mode != MODE_HOTKEY) {
++		os_atomic_set_bool(&gc->use_active_window, false);
++		os_atomic_set_bool(&gc->release_window, false);
++	}
++	const bool use_active = os_atomic_exchange_bool(&gc->use_active_window, false);
++	const struct window *target = NULL;
++	if (os_atomic_exchange_bool(&gc->release_window, false)) {
++		/* nothing */
++	} else if (use_active) {
++		for (size_t i = 0; i < windows.num && !target; i++) {
++			if (windows.array[i].id == active)
++				target = &windows.array[i];
++		}
++	} else {
++		target = find_target(gc, &windows, active);
++	}
++	pthread_mutex_unlock(&gc->mutex);
++
++	set_target(gc, target);
++	windows_free(&windows);
++}
++
++static void *search_thread(void *data)
++{
++	struct game_capture *gc = data;
++	os_set_thread_name("game-capture: search");
++
++	while (!os_atomic_load_bool(&gc->stop)) {
++		if (obs_source_showing(gc->source) || os_atomic_load_bool(&gc->use_active_window) ||
++		    os_atomic_load_bool(&gc->release_window))
++			search(gc);
++		os_event_timedwait(gc->wake, SEARCH_INTERVAL_MS);
++	}
++	return NULL;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Settings */
++
++static const char *gc_name(void *unused)
++{
++	UNUSED_PARAMETER(unused);
++	return obs_module_text("GameCapture");
++}
++
++/* Windows are saved as "title:class:exe", with escaped separators */
++static void append_escaped(struct dstr *out, const struct dstr *part)
++{
++	struct dstr escaped = {0};
++	dstr_copy_dstr(&escaped, part);
++	dstr_replace(&escaped, "#", "#22");
++	dstr_replace(&escaped, ":", "#3A");
++	dstr_cat_dstr(out, &escaped);
++	dstr_free(&escaped);
++}
++
++static char *unescape(const char *start, size_t len)
++{
++	struct dstr part = {0};
++	dstr_ncopy(&part, start, len);
++	dstr_replace(&part, "#3A", ":");
++	dstr_replace(&part, "#22", "#");
++	return part.array ? part.array : bstrdup("");
++}
++
++static void set_window(struct game_capture *gc, const char *value)
++{
++	bfree(gc->title);
++	bfree(gc->class);
++	bfree(gc->exe);
++
++	const char *class = strchr(value, ':');
++	const char *exe = class ? strchr(class + 1, ':') : NULL;
++	gc->title = unescape(value, class ? (size_t)(class - value) : strlen(value));
++	gc->class = class ? unescape(class + 1, exe ? (size_t)(exe - class - 1) : strlen(class + 1)) : bstrdup("");
++	gc->exe = exe ? unescape(exe + 1, strlen(exe + 1)) : bstrdup("");
++}
++
++static enum capture_mode get_mode(obs_data_t *settings)
++{
++	if (obs_data_has_user_value(settings, SETTING_ANY_FULLSCREEN) &&
++	    !obs_data_has_user_value(settings, SETTING_MODE))
++		return obs_data_get_bool(settings, SETTING_ANY_FULLSCREEN) ? MODE_ANY_FULLSCREEN : MODE_WINDOW;
++
++	const char *name = obs_data_get_string(settings, SETTING_MODE);
++	for (int mode = MODE_AUTO; mode <= MODE_HOTKEY; mode++) {
++		if (strcmp(name, mode_names[mode]) == 0)
++			return mode;
++	}
++	return MODE_AUTO;
++}
++
++static void gc_update(void *data, obs_data_t *settings)
++{
++	struct game_capture *gc = data;
++	const enum capture_mode mode = get_mode(settings);
++	const bool own_placeholder = obs_data_get_bool(settings, SETTING_USE_OWN_PLACEHOLDER);
++	const char *placeholder =
++		obs_data_get_string(settings, own_placeholder ? SETTING_OWN_PLACEHOLDER : SETTING_PLACEHOLDER_IMAGE);
++	const char *rules_path = obs_data_get_string(settings, SETTING_RULES);
++
++	uint32_t width = (uint32_t)obs_data_get_int(settings, SETTING_WIDTH);
++	uint32_t height = (uint32_t)obs_data_get_int(settings, SETTING_HEIGHT);
++	if (!width || !height) {
++		/* Of the main canvas. The one being rendered could be the vertical one. */
++		struct obs_video_info ovi = {0};
++		const bool has_video = obs_get_video_info(&ovi) && ovi.base_width && ovi.base_height;
++		width = has_video ? ovi.base_width : 1920;
++		height = has_video ? ovi.base_height : 1080;
++	}
++
++	pthread_mutex_lock(&gc->mutex);
++	if (gc->configured && gc->mode != mode)
++		os_atomic_set_bool(&gc->release_window, mode == MODE_HOTKEY);
++	gc->mode = mode;
++	gc->priority = (enum window_priority)obs_data_get_int(settings, SETTING_PRIORITY);
++	gc->width = width;
++	gc->height = height;
++	set_window(gc, obs_data_get_string(settings, SETTING_WINDOW));
++	if (!gc->rules_path || strcmp(gc->rules_path, rules_path) != 0 || !gc->rules.num) {
++		bfree(gc->rules_path);
++		gc->rules_path = bstrdup(rules_path);
++		load_rules(gc);
++	}
++	if (!gc->placeholder_path || strcmp(gc->placeholder_path, placeholder) != 0) {
++		bfree(gc->placeholder_path);
++		gc->placeholder_path = bstrdup(placeholder);
++		gc->reload_placeholder = true;
++	}
++	gc->configured = true;
++	pthread_mutex_unlock(&gc->mutex);
++
++	obs_data_t *capture = obs_data_create();
++	obs_data_set_bool(capture, "show_cursor", obs_data_get_bool(settings, SETTING_CURSOR));
++	obs_data_set_bool(capture, "exclude_alpha", !obs_data_get_bool(settings, SETTING_TRANSPARENCY));
++	obs_source_update(gc->capture, capture);
++	obs_data_release(capture);
++
++	if (gc->text) {
++		obs_data_t *text = obs_data_create();
++		obs_data_set_string(text, "text",
++				    own_placeholder ? "" : obs_data_get_string(settings, SETTING_PLACEHOLDER_TEXT));
++		obs_source_update(gc->text, text);
++		obs_data_release(text);
++	}
++	os_event_signal(gc->wake);
++}
++
++static void gc_defaults(obs_data_t *settings)
++{
++	obs_data_set_default_string(settings, SETTING_MODE, mode_names[MODE_AUTO]);
++	obs_data_set_default_int(settings, SETTING_PRIORITY, PRIORITY_EXE);
++	obs_data_set_default_bool(settings, SETTING_CURSOR, true);
++	obs_data_set_default_bool(settings, SETTING_TRANSPARENCY, false);
++	obs_data_set_default_bool(settings, SETTING_USE_OWN_PLACEHOLDER, false);
++	obs_data_set_default_string(settings, SETTING_PLACEHOLDER_TEXT, obs_module_text("GameCapture.Searching"));
++}
++
++static bool settings_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
++{
++	UNUSED_PARAMETER(property);
++	const enum capture_mode mode = get_mode(settings);
++	obs_property_set_visible(obs_properties_get(props, SETTING_WINDOW), mode == MODE_WINDOW);
++	obs_property_set_visible(obs_properties_get(props, SETTING_PRIORITY), mode == MODE_WINDOW);
++	obs_property_set_visible(obs_properties_get(props, SETTING_USE_OWN_PLACEHOLDER), mode == MODE_AUTO);
++	obs_property_set_visible(obs_properties_get(props, SETTING_OWN_PLACEHOLDER),
++				 mode == MODE_AUTO && obs_data_get_bool(settings, SETTING_USE_OWN_PLACEHOLDER));
++	return true;
++}
++
++static void add_windows(struct game_capture *gc, obs_property_t *list)
++{
++	obs_property_list_add_string(list, "", "");
++
++	/* Keep showing the chosen window while it is not open */
++	obs_data_t *settings = gc ? obs_source_get_settings(gc->source) : NULL;
++	const char *chosen = settings ? obs_data_get_string(settings, SETTING_WINDOW) : "";
++	bool found = !*chosen;
++
++	window_list_t windows;
++	da_init(windows);
++	get_windows(&windows);
++	for (size_t i = 0; i < windows.num; i++) {
++		const struct window *w = &windows.array[i];
++		struct dstr value = {0}, label = {0};
++		append_escaped(&value, &w->title);
++		dstr_cat_ch(&value, ':');
++		append_escaped(&value, &w->class);
++		dstr_cat_ch(&value, ':');
++		append_escaped(&value, &w->exe);
++		const struct dstr *program = dstr_is_empty(&w->exe) ? &w->class : &w->exe;
++		if (dstr_is_empty(program))
++			dstr_copy_dstr(&label, &w->title);
++		else
++			dstr_printf(&label, "[%s]: %s", program->array, w->title.array);
++		obs_property_list_add_string(list, label.array, value.array);
++		found |= strcmp(value.array, chosen) == 0;
++		dstr_free(&label);
++		dstr_free(&value);
++	}
++	windows_free(&windows);
++
++	if (!found) {
++		struct dstr label = {0};
++		pthread_mutex_lock(&gc->mutex);
++		dstr_printf(&label, "[%s]: %s", gc->exe, gc->title);
++		pthread_mutex_unlock(&gc->mutex);
++		obs_property_list_insert_string(list, 1, label.array, chosen);
++		dstr_free(&label);
++	}
++	obs_data_release(settings);
++}
++
++static obs_properties_t *gc_properties(void *data)
++{
++	obs_properties_t *props = obs_properties_create();
++	obs_property_t *p = obs_properties_add_list(props, SETTING_MODE, obs_module_text("GameCapture.Mode"),
++						    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
++	obs_property_list_add_string(p, obs_module_text("GameCapture.AutoCapture"), mode_names[MODE_AUTO]);
++	obs_property_list_add_string(p, obs_module_text("GameCapture.AnyFullscreen"), mode_names[MODE_ANY_FULLSCREEN]);
++	obs_property_list_add_string(p, obs_module_text("GameCapture.CaptureWindow"), mode_names[MODE_WINDOW]);
++	obs_property_list_add_string(p, obs_module_text("GameCapture.UseHotkey"), mode_names[MODE_HOTKEY]);
++	obs_property_set_modified_callback(p, settings_changed);
++
++	p = obs_properties_add_list(props, SETTING_WINDOW, obs_module_text("Window"), OBS_COMBO_TYPE_LIST,
++				    OBS_COMBO_FORMAT_STRING);
++	add_windows(data, p);
++
++	p = obs_properties_add_list(props, SETTING_PRIORITY, obs_module_text("GameCapture.Priority"),
++				    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
++	obs_property_list_add_int(p, obs_module_text("GameCapture.Priority.Title"), PRIORITY_TITLE);
++	obs_property_list_add_int(p, obs_module_text("GameCapture.Priority.Class"), PRIORITY_CLASS);
++	obs_property_list_add_int(p, obs_module_text("GameCapture.Priority.Exe"), PRIORITY_EXE);
++
++	p = obs_properties_add_bool(props, SETTING_USE_OWN_PLACEHOLDER, obs_module_text("GameCapture.OwnPlaceholder"));
++	obs_property_set_modified_callback(p, settings_changed);
++	obs_properties_add_path(props, SETTING_OWN_PLACEHOLDER, obs_module_text("GameCapture.PlaceholderImage"),
++				OBS_PATH_FILE, "Image Files (*.png *.jpg *.jpeg *.bmp *.gif)", NULL);
++
++	obs_properties_add_bool(props, SETTING_TRANSPARENCY, obs_module_text("GameCapture.AllowTransparency"));
++	obs_properties_add_bool(props, SETTING_CURSOR, obs_module_text("CaptureCursor"));
++	return props;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Source */
++
++static bool hotkey_start(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
++{
++	UNUSED_PARAMETER(id);
++	UNUSED_PARAMETER(hotkey);
++	struct game_capture *gc = data;
++	if (pressed) {
++		os_atomic_set_bool(&gc->use_active_window, true);
++		os_event_signal(gc->wake);
++	}
++	return true;
++}
++
++static bool hotkey_stop(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
++{
++	UNUSED_PARAMETER(id);
++	UNUSED_PARAMETER(hotkey);
++	struct game_capture *gc = data;
++	if (pressed) {
++		os_atomic_set_bool(&gc->release_window, true);
++		os_event_signal(gc->wake);
++	}
++	return true;
++}
++
++static void gc_destroy(void *data)
++{
++	struct game_capture *gc = data;
++
++	if (gc->thread_started) {
++		os_atomic_set_bool(&gc->stop, true);
++		os_event_signal(gc->wake);
++		pthread_join(gc->thread, NULL);
++	}
++
++	if (gc->capture) {
++		obs_source_remove_active_child(gc->source, gc->capture);
++		obs_source_release(gc->capture);
++	}
++	obs_source_release(gc->text);
++
++	obs_enter_graphics();
++	gs_image_file_free(&gc->placeholder);
++	obs_leave_graphics();
++
++	free_rules(gc);
++	bfree(gc->title);
++	bfree(gc->class);
++	bfree(gc->exe);
++	bfree(gc->rules_path);
++	bfree(gc->placeholder_path);
++	os_event_destroy(gc->wake);
++	pthread_mutex_destroy(&gc->mutex);
++	bfree(gc);
++}
++
++static void *gc_create(obs_data_t *settings, obs_source_t *source)
++{
++	struct game_capture *gc = bzalloc(sizeof(*gc));
++	gc->source = source;
++	pthread_mutex_init(&gc->mutex, NULL);
++	os_event_init(&gc->wake, OS_EVENT_TYPE_AUTO);
++
++	gc->capture = obs_source_create_private("xcomposite_input", "game capture window", NULL);
++	if (!gc->capture) {
++		gc_destroy(gc);
++		return NULL;
++	}
++	obs_source_add_active_child(source, gc->capture);
++
++	obs_data_t *text = obs_data_create();
++	obs_data_t *font = obs_data_create();
++	obs_data_set_string(font, "face", "Sans Serif");
++	obs_data_set_int(font, "size", PLACEHOLDER_FONT_SIZE);
++	obs_data_set_obj(text, "font", font);
++	gc->text = obs_source_create_private("text_ft2_source", "game capture text", text);
++	obs_data_release(font);
++	obs_data_release(text);
++
++	obs_hotkey_pair_register_source(source, "hotkey_start", obs_module_text("GameCapture.HotkeyStart"),
++					"hotkey_stop", obs_module_text("GameCapture.HotkeyStop"), hotkey_start,
++					hotkey_stop, gc, gc);
++
++	gc_update(gc, settings);
++	gc->thread_started = pthread_create(&gc->thread, NULL, search_thread, gc) == 0;
++	return gc;
++}
++
++static void gc_show(void *data)
++{
++	struct game_capture *gc = data;
++	os_event_signal(gc->wake);
++}
++
++static void gc_tick(void *data, float seconds)
++{
++	UNUSED_PARAMETER(seconds);
++	struct game_capture *gc = data;
++
++	pthread_mutex_lock(&gc->mutex);
++	char *path = gc->reload_placeholder ? bstrdup(gc->placeholder_path) : NULL;
++	gc->reload_placeholder = false;
++	pthread_mutex_unlock(&gc->mutex);
++	if (!path)
++		return;
++
++	gs_image_file_t image = {0};
++	if (*path)
++		gs_image_file_init(&image, path);
++	obs_enter_graphics();
++	gs_image_file_free(&gc->placeholder);
++	gc->placeholder = image;
++	gs_image_file_init_texture(&gc->placeholder);
++	obs_leave_graphics();
++	bfree(path);
++}
++
++static uint32_t gc_width(void *data)
++{
++	struct game_capture *gc = data;
++	return gc->mode == MODE_AUTO ? gc->width : obs_source_get_width(gc->capture);
++}
++
++static uint32_t gc_height(void *data)
++{
++	struct game_capture *gc = data;
++	return gc->mode == MODE_AUTO ? gc->height : obs_source_get_height(gc->capture);
++}
++
++/* Draws a source as large as possible in the middle of the given area */
++static void render_fitted(obs_source_t *source, float width, float height, float area_width, float area_height)
++{
++	const float cx = (float)obs_source_get_width(source);
++	const float cy = (float)obs_source_get_height(source);
++	if (cx < 1.0f || cy < 1.0f)
++		return;
++	const float scale = fminf(area_width / cx, area_height / cy);
++
++	gs_matrix_push();
++	gs_matrix_translate3f((width - cx * scale) / 2.0f, (height - cy * scale) / 2.0f, 0.0f);
++	gs_matrix_scale3f(scale, scale, 1.0f);
++	obs_source_video_render(source);
++	gs_matrix_pop();
++}
++
++static void gc_render(void *data, gs_effect_t *effect)
++{
++	UNUSED_PARAMETER(effect);
++	struct game_capture *gc = data;
++
++	if (gc->mode != MODE_AUTO) {
++		obs_source_video_render(gc->capture);
++		return;
++	}
++
++	/* Keeps its size, so that the scene does not change with every game */
++	const float width = (float)gc->width, height = (float)gc->height;
++	if (obs_source_get_width(gc->capture) && obs_source_get_height(gc->capture)) {
++		render_fitted(gc->capture, width, height, width, height);
++		return;
++	}
++	if (gc->placeholder.texture) {
++		gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
++		gs_effect_set_texture(gs_effect_get_param_by_name(draw, "image"), gc->placeholder.texture);
++		while (gs_effect_loop(draw, "Draw"))
++			gs_draw_sprite(gc->placeholder.texture, 0, gc->width, gc->height);
++	}
++	/* The image has a band for it, an eighth of the height */
++	if (gc->text)
++		render_fitted(gc->text, width, height * 0.987f, width * 0.9f, height / 12.0f);
++}
++
++static void gc_enum_sources(void *data, obs_source_enum_proc_t callback, void *param)
++{
++	struct game_capture *gc = data;
++	if (gc->capture)
++		callback(gc->source, gc->capture, param);
++}
++
++void game_capture_load(void)
++{
++	xcb_connection_t *conn = xcomp_connection();
++	atoms.active_window = get_atom(conn, "_NET_ACTIVE_WINDOW");
++	atoms.stacking = get_atom(conn, "_NET_CLIENT_LIST_STACKING");
++	atoms.pid = get_atom(conn, "_NET_WM_PID");
++	atoms.state = get_atom(conn, "_NET_WM_STATE");
++	atoms.fullscreen = get_atom(conn, "_NET_WM_STATE_FULLSCREEN");
++	atoms.type = get_atom(conn, "_NET_WM_WINDOW_TYPE");
++	atoms.desktop = get_atom(conn, "_NET_WM_WINDOW_TYPE_DESKTOP");
++	atoms.dock = get_atom(conn, "_NET_WM_WINDOW_TYPE_DOCK");
++
++	struct obs_source_info game_capture = {
++		.id = "game_capture",
++		.type = OBS_SOURCE_TYPE_INPUT,
++		.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE,
++		.get_name = gc_name,
++		.create = gc_create,
++		.destroy = gc_destroy,
++		.update = gc_update,
++		.get_defaults = gc_defaults,
++		.get_properties = gc_properties,
++		.show = gc_show,
++		.video_tick = gc_tick,
++		.video_render = gc_render,
++		.get_width = gc_width,
++		.get_height = gc_height,
++		.enum_active_sources = gc_enum_sources,
++		.icon_type = OBS_ICON_TYPE_GAME_CAPTURE,
++	};
++	obs_register_source(&game_capture);
++}
+diff --git a/plugins/linux-capture/xcomposite-input.c b/plugins/linux-capture/xcomposite-input.c
+index 0e86fe443..85a28a2d6 100644
+--- a/plugins/linux-capture/xcomposite-input.c
++++ b/plugins/linux-capture/xcomposite-input.c
+@@ -41,7 +41,7 @@ xcb_atom_t ATOM__NET_CLIENT_LIST;
+ struct xcompcap {
+ 	obs_source_t *source;
+ 
+-	const char *windowName;
++	char *windowName;
+ 	xcb_window_t win;
+ 	int crop_top;
+ 	int crop_left;
+@@ -71,6 +71,16 @@ struct xcompcap {
+ static void xcompcap_update(void *data, obs_data_t *settings);
+ static xcb_window_t convert_encoded_window_id(const char *str, char **p_wname, char **p_wcls);
+ 
++Display *xcomp_display(void)
++{
++	return disp;
++}
++
++xcb_connection_t *xcomp_connection(void)
++{
++	return conn;
++}
++
+ xcb_atom_t get_atom(xcb_connection_t *conn, const char *name)
+ {
+ 	xcb_intern_atom_cookie_t atom_c = xcb_intern_atom(conn, 1, strlen(name), name);
+@@ -585,6 +595,7 @@ static void xcompcap_destroy(void *data)
+ 	obs_leave_graphics();
+ 
+ 	pthread_mutex_destroy(&s->lock);
++	bfree(s->windowName);
+ 	bfree(s);
+ }
+ 
+@@ -854,7 +865,7 @@ static void xcompcap_update(void *data, obs_data_t *settings)
+ 
+ 	obs_enter_graphics();
+ 	pthread_mutex_lock(&s->lock);
+-	char *prev_name = bstrdup(s->windowName);
++	char *prev_name = s->windowName;
+ 
+ 	s->crop_top = obs_data_get_int(settings, "cut_top");
+ 	s->crop_left = obs_data_get_int(settings, "cut_left");
+@@ -864,8 +875,10 @@ static void xcompcap_update(void *data, obs_data_t *settings)
+ 	s->include_border = obs_data_get_bool(settings, "include_border");
+ 	s->exclude_alpha = obs_data_get_bool(settings, "exclude_alpha");
+ 
+-	s->windowName = obs_data_get_string(settings, "capture_window");
+-	if (s->window_hooked && strcmp(prev_name, s->windowName) != 0) {
++	/* A copy, because the settings can be changed while this is in use */
++	s->windowName = bstrdup(obs_data_get_string(settings, "capture_window"));
++	const bool other_window = !prev_name || strcmp(prev_name, s->windowName) != 0;
++	if (s->window_hooked && other_window) {
+ 		s->window_hooked = false;
+ 
+ 		signal_handler_t *sh = obs_source_get_signal_handler(s->source);
+@@ -876,6 +889,8 @@ static void xcompcap_update(void *data, obs_data_t *settings)
+ 	}
+ 	bfree(prev_name);
+ 
++	/* Without this it would be registered twice, and stay so after it is gone */
++	watcher_unregister(conn, s);
+ 	s->win = xcomp_find_window(conn, disp, s->windowName);
+ 	if (!s->window_hooked && xcomp_window_exists(conn, s->win)) {
+ 		s->window_hooked = true;
+@@ -893,7 +908,7 @@ static void xcompcap_update(void *data, obs_data_t *settings)
+ 		calldata_free(&data);
+ 	}
+ 
+-	if (s->win && s->windowName) {
++	if (s->win && other_window) {
+ 		struct dstr wname = xcomp_window_name(conn, disp, s->win);
+ 		struct dstr wcls = xcomp_window_class(conn, s->win);
+ 		blog(LOG_INFO,
+@@ -973,6 +988,7 @@ void xcomposite_load(void)
+ 	};
+ 
+ 	obs_register_source(&sinfo);
++	game_capture_load();
+ }
+ 
+ void xcomposite_unload(void)
+diff --git a/plugins/linux-capture/xcomposite-input.h b/plugins/linux-capture/xcomposite-input.h
+index cf8ff2fb0..a65d7ba2b 100644
+--- a/plugins/linux-capture/xcomposite-input.h
++++ b/plugins/linux-capture/xcomposite-input.h
+@@ -1,4 +1,21 @@
+ #pragma once
+ 
++#include <X11/Xlib.h>
++#include <xcb/xcb.h>
++#include <util/darray.h>
++#include <util/dstr.h>
++
+ void xcomposite_load(void);
+ void xcomposite_unload(void);
++
++/* Used by the game capture, which xcomposite_load registers if windows can be captured */
++void game_capture_load(void);
++
++Display *xcomp_display(void);
++xcb_connection_t *xcomp_connection(void);
++xcb_atom_t get_atom(xcb_connection_t *conn, const char *name);
++xcb_get_property_reply_t *xcomp_property_sync(xcb_connection_t *conn, xcb_window_t win, xcb_atom_t atom);
++bool xcomp_window_exists(xcb_connection_t *conn, xcb_window_t win);
++struct dstr xcomp_window_name(xcb_connection_t *conn, Display *disp, xcb_window_t win);
++struct dstr xcomp_window_class(xcb_connection_t *conn, xcb_window_t win);
++struct darray xcomp_top_level_windows(xcb_connection_t *conn);
 diff --git a/plugins/linux-pulseaudio/pulse-input.c b/plugins/linux-pulseaudio/pulse-input.c
-index 591446fe0..003ad79bf 100644
+index 591446fe0..ab7684b10 100644
 --- a/plugins/linux-pulseaudio/pulse-input.c
 +++ b/plugins/linux-pulseaudio/pulse-input.c
-@@ -390,6 +390,9 @@ static void pulse_stop_recording(struct pulse_data *data)
+@@ -17,7 +17,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include <util/platform.h>
+ #include <util/bmem.h>
++#include <util/threading.h>
+ #include <util/util_uint64.h>
++#include <util/dstr.h>
+ #include <obs-module.h>
+ 
+ #include "pulse-wrapper.h"
+@@ -32,8 +34,12 @@ struct pulse_data {
+ 	obs_source_t *source;
+ 	pa_stream *stream;
+ 
++	/* protects the stream and the settings, which the tick can change too */
++	pthread_mutex_t mutex;
++
+ 	/* user settings */
+-	char *device;
++	char *device_id;
++	char *device; /* what is recorded, the actual name if device_id is "default" */
+ 	bool is_default;
+ 	bool input;
+ 
+@@ -48,8 +54,16 @@ struct pulse_data {
+ 	/* statistics */
+ 	uint_fast32_t packets;
+ 	uint_fast64_t frames;
++
++	/* device changes */
++	long change_count;
++	float since_check;
++	bool retry;
+ };
+ 
++#define CHECK_INTERVAL 1.0f
++#define RETRY_INTERVAL 5.0f
++
+ static void pulse_stop_recording(struct pulse_data *data);
+ 
+ /**
+@@ -235,11 +249,12 @@ static void pulse_server_info(pa_context *c, const pa_server_info *i, void *user
+ 
+ 	if (data->is_default) {
+ 		bfree(data->device);
+-		if (data->input) {
++		data->device = NULL;
++		if (data->input && i->default_source_name) {
+ 			data->device = bstrdup(i->default_source_name);
+ 
+ 			blog(LOG_DEBUG, "Default input device: '%s'", data->device);
+-		} else {
++		} else if (!data->input && i->default_sink_name) {
+ 			char *monitor = bzalloc(strlen(i->default_sink_name) + 9);
+ 			strcat(monitor, i->default_sink_name);
+ 			strcat(monitor, ".monitor");
+@@ -320,6 +335,11 @@ static int_fast32_t pulse_start_recording(struct pulse_data *data)
+ 		blog(LOG_ERROR, "Unable to get server info !");
+ 		return -1;
+ 	}
++	if (!data->device || !*data->device) {
++		blog(LOG_WARNING, "There is no audio device");
++		return -1;
++	}
++	data->format = PA_SAMPLE_INVALID;
+ 
+ 	if (pulse_get_source_info(pulse_source_info, data->device, (void *)data) < 0) {
+ 		blog(LOG_ERROR, "Unable to get source info !");
+@@ -390,6 +410,9 @@ static void pulse_stop_recording(struct pulse_data *data)
  {
  	if (data->stream) {
  		pulse_lock();
@@ -84,11 +1257,356 @@ index 591446fe0..003ad79bf 100644
  		pa_stream_disconnect(data->stream);
  		pa_stream_unref(data->stream);
  		data->stream = NULL;
+@@ -514,8 +537,9 @@ static void pulse_destroy(void *vptr)
+ 
+ 	pulse_unref();
+ 
+-	if (data->device)
+-		bfree(data->device);
++	pthread_mutex_destroy(&data->mutex);
++	bfree(data->device_id);
++	bfree(data->device);
+ 	bfree(data);
+ }
+ 
+@@ -527,25 +551,89 @@ static void pulse_update(void *vptr, obs_data_t *settings)
+ 	PULSE_DATA(vptr);
+ 	bool restart = false;
+ 	const char *new_device = obs_data_get_string(settings, "device_id");
+-	if (!data->device || strcmp(data->device, new_device) != 0) {
++	pthread_mutex_lock(&data->mutex);
++	if (!data->device_id || strcmp(data->device_id, new_device) != 0) {
+ 		/* Signal to deduplication logic in case the device is also used for monitoring. */
+ 		if (!data->input)
+ 			obs_source_audio_output_capture_device_changed(data->source, new_device);
+ 
+-		if (data->device)
+-			bfree(data->device);
++		bfree(data->device_id);
++		bfree(data->device);
+ 
++		data->device_id = bstrdup(new_device);
+ 		data->device = bstrdup(new_device);
+ 		data->is_default = strcmp("default", data->device) == 0;
+ 		restart = true;
+ 	}
+ 
+-	if (!restart)
++	if (restart) {
++		if (data->stream)
++			pulse_stop_recording(data);
++		data->change_count = pulse_change_count();
++		pulse_start_recording(data);
++	}
++	pthread_mutex_unlock(&data->mutex);
++}
++
++static void pulse_get_default(pa_context *c, const pa_server_info *i, void *userdata)
++{
++	UNUSED_PARAMETER(c);
++	struct dstr *name = userdata;
++	if (i) {
++		/* The first character tells which one is wanted */
++		const bool input = name->array[0] == 'i';
++		dstr_copy(name, input ? i->default_source_name : i->default_sink_name);
++		if (!input && !dstr_is_empty(name))
++			dstr_cat(name, ".monitor");
++	}
++	pulse_signal(0);
++}
++
++/**
++ * Follow the default device, and continue when the chosen one is back
++ */
++static void pulse_tick(void *vptr, float seconds)
++{
++	PULSE_DATA(vptr);
++
++	data->since_check += seconds;
++	if (data->since_check < (data->retry ? RETRY_INTERVAL : CHECK_INTERVAL))
+ 		return;
++	data->since_check = 0.0f;
+ 
+-	if (data->stream)
+-		pulse_stop_recording(data);
+-	pulse_start_recording(data);
++	const long change_count = pulse_change_count();
++	if (change_count == data->change_count && !data->retry)
++		return;
++
++	pthread_mutex_lock(&data->mutex);
++	data->change_count = change_count;
++	data->retry = !pulse_reconnect();
++	if (data->retry)
++		goto unlock;
++
++	bool good = false;
++	if (data->stream) {
++		pulse_lock();
++		good = PA_STREAM_IS_GOOD(pa_stream_get_state(data->stream));
++		pulse_unlock();
++	}
++
++	if (good && data->is_default) {
++		struct dstr name = {0};
++		dstr_copy(&name, data->input ? "i" : "o");
++		pulse_get_server_info(pulse_get_default, &name);
++		good = dstr_is_empty(&name) || dstr_cmp(&name, data->device) == 0;
++		dstr_free(&name);
++	}
++
++	if (!good) {
++		blog(LOG_INFO, "Audio devices changed, restarting '%s'", obs_source_get_name(data->source));
++		if (data->stream)
++			pulse_stop_recording(data);
++		pulse_start_recording(data);
++	}
++unlock:
++	pthread_mutex_unlock(&data->mutex);
+ }
+ 
+ /**
+@@ -557,6 +645,7 @@ static void *pulse_create(obs_data_t *settings, obs_source_t *source, bool input
+ 
+ 	data->input = input;
+ 	data->source = source;
++	pthread_mutex_init(&data->mutex, NULL);
+ 
+ 	pulse_init();
+ 	pulse_update(data, settings);
+@@ -582,6 +671,7 @@ struct obs_source_info pulse_input_capture = {
+ 	.create = pulse_input_create,
+ 	.destroy = pulse_destroy,
+ 	.update = pulse_update,
++	.video_tick = pulse_tick,
+ 	.get_defaults = pulse_defaults,
+ 	.get_properties = pulse_input_properties,
+ 	.icon_type = OBS_ICON_TYPE_AUDIO_INPUT,
+@@ -595,6 +685,7 @@ struct obs_source_info pulse_output_capture = {
+ 	.create = pulse_output_create,
+ 	.destroy = pulse_destroy,
+ 	.update = pulse_update,
++	.video_tick = pulse_tick,
+ 	.get_defaults = pulse_defaults,
+ 	.get_properties = pulse_output_properties,
+ 	.icon_type = OBS_ICON_TYPE_AUDIO_OUTPUT,
+diff --git a/plugins/linux-pulseaudio/pulse-wrapper.c b/plugins/linux-pulseaudio/pulse-wrapper.c
+index ff383e601..871ab61ca 100644
+--- a/plugins/linux-pulseaudio/pulse-wrapper.c
++++ b/plugins/linux-pulseaudio/pulse-wrapper.c
+@@ -17,9 +17,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include <pthread.h>
+ 
++#include <pulse/subscribe.h>
+ #include <pulse/thread-mainloop.h>
+ 
+ #include <util/base.h>
++#include <util/threading.h>
+ #include <obs.h>
+ 
+ #include "pulse-wrapper.h"
+@@ -29,21 +31,51 @@ static uint_fast32_t pulse_refs = 0;
+ static pthread_mutex_t pulse_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pa_threaded_mainloop *pulse_mainloop = NULL;
+ static pa_context *pulse_context = NULL;
++static volatile long pulse_changes = 0;
++
++/**
++ * called when devices come and go, or when another one becomes the default
++ */
++static void pulse_devices_changed(pa_context *c, pa_subscription_event_type_t type, uint32_t index, void *userdata)
++{
++	UNUSED_PARAMETER(c);
++	UNUSED_PARAMETER(index);
++	UNUSED_PARAMETER(userdata);
++
++	/* Devices also change with every volume step */
++	if ((type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SERVER ||
++	    (type & PA_SUBSCRIPTION_EVENT_TYPE_MASK) != PA_SUBSCRIPTION_EVENT_CHANGE)
++		os_atomic_inc_long(&pulse_changes);
++}
+ 
+ /**
+  * context status change callback
+- *
+- * @todo this is currently a noop, we want to reconnect here if the connection
+- *       is lost ...
+  */
+ static void pulse_context_state_changed(pa_context *c, void *userdata)
+ {
+ 	UNUSED_PARAMETER(userdata);
+-	UNUSED_PARAMETER(c);
++
++	const pa_context_state_t state = pa_context_get_state(c);
++	if (state == PA_CONTEXT_READY) {
++		pa_context_set_subscribe_callback(c, pulse_devices_changed, NULL);
++		pa_operation *op = pa_context_subscribe(
++			c, PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SERVER, NULL,
++			NULL);
++		if (op)
++			pa_operation_unref(op);
++	} else if (state == PA_CONTEXT_FAILED) {
++		blog(LOG_WARNING, "pulse-input: Connection to the sound server failed or was lost");
++		os_atomic_inc_long(&pulse_changes);
++	}
+ 
+ 	pulse_signal(0);
+ }
+ 
++long pulse_change_count()
++{
++	return os_atomic_load_long(&pulse_changes);
++}
++
+ /**
+  * get the default properties
+  */
+@@ -83,18 +115,38 @@ static int_fast32_t pulse_context_ready()
+ {
+ 	pulse_lock();
+ 
+-	if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_context))) {
+-		pulse_unlock();
+-		return -1;
+-	}
+-
+-	while (pa_context_get_state(pulse_context) != PA_CONTEXT_READY)
++	while (pa_context_get_state(pulse_context) != PA_CONTEXT_READY) {
++		if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_context))) {
++			pulse_unlock();
++			return -1;
++		}
+ 		pulse_wait();
++	}
+ 
+ 	pulse_unlock();
+ 	return 0;
+ }
+ 
++bool pulse_reconnect()
++{
++	bool good = true;
++	pthread_mutex_lock(&pulse_mutex);
++	if (pulse_context) {
++		pulse_lock();
++		good = PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_context));
++		if (!good) {
++			pa_context_set_state_callback(pulse_context, NULL, NULL);
++			pa_context_unref(pulse_context);
++			pulse_context = NULL;
++		}
++		pulse_unlock();
++		if (!good)
++			pulse_init_context();
++	}
++	pthread_mutex_unlock(&pulse_mutex);
++	return pulse_context_ready() == 0;
++}
++
+ int_fast32_t pulse_init()
+ {
+ 	pthread_mutex_lock(&pulse_mutex);
+diff --git a/plugins/linux-pulseaudio/pulse-wrapper.h b/plugins/linux-pulseaudio/pulse-wrapper.h
+index bcfc8af76..5e3c4f7b2 100644
+--- a/plugins/linux-pulseaudio/pulse-wrapper.h
++++ b/plugins/linux-pulseaudio/pulse-wrapper.h
+@@ -22,6 +22,19 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ #pragma once
+ 
++/**
++ * Number of times that devices appeared, disappeared or became the default, or
++ * that the connection was lost
++ */
++long pulse_change_count();
++
++/**
++ * Connect again if the sound server was restarted
++ *
++ * @return true if there is a connection
++ */
++bool pulse_reconnect();
++
+ /**
+  * Initialize the pulseaudio mainloop and increase the reference count
+  */
 diff --git a/plugins/linux-v4l2/v4l2-input.c b/plugins/linux-v4l2/v4l2-input.c
-index 56e92b95c..656261ff8 100644
+index 56e92b95c..9b2bebdf4 100644
 --- a/plugins/linux-v4l2/v4l2-input.c
 +++ b/plugins/linux-v4l2/v4l2-input.c
-@@ -817,7 +817,8 @@ static obs_properties_t *v4l2_properties(void *vptr)
+@@ -99,6 +99,7 @@ struct v4l2_data {
+ static void v4l2_init(struct v4l2_data *data);
+ static void v4l2_terminate(struct v4l2_data *data);
+ static void v4l2_update(void *vptr, obs_data_t *settings);
++static void v4l2_defaults(obs_data_t *settings);
+ 
+ /**
+  * Prepare the output frame structure for obs and compute plane offsets
+@@ -291,8 +292,45 @@ static const char *v4l2_getname(void *unused)
+ 	return obs_module_text("V4L2Input");
+ }
+ 
++/**
++ * The first camera, or an empty string. Leaves out virtual cameras, since the
++ * only one here could be our own.
++ */
++static void v4l2_find_camera(struct dstr *device)
++{
++	struct dstr path = {0};
++
++	dstr_copy(device, "");
++	for (int i = 0; i < 64; i++) {
++		dstr_printf(&path, "/dev/video%d", i);
++		if (!os_file_exists(path.array))
++			continue;
++		const int fd = v4l2_open(path.array, O_RDWR | O_NONBLOCK);
++		if (fd == -1)
++			continue;
++
++		struct v4l2_capability cap;
++		const bool known = v4l2_ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0;
++		v4l2_close(fd);
++		if (!known || strcmp((const char *)cap.driver, "v4l2 loopback") == 0)
++			continue;
++
++		const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
++		if (caps & V4L2_CAP_VIDEO_CAPTURE) {
++			dstr_copy_dstr(device, &path);
++			break;
++		}
++	}
++	dstr_free(&path);
++}
++
+ static void v4l2_defaults(obs_data_t *settings)
+ {
++	struct dstr device = {0};
++	v4l2_find_camera(&device);
++	obs_data_set_default_string(settings, "device_id", device.array ? device.array : "");
++	dstr_free(&device);
++
+ 	obs_data_set_default_int(settings, "input", -1);
+ 	obs_data_set_default_int(settings, "pixelformat", -1);
+ 	obs_data_set_default_int(settings, "standard", -1);
+@@ -741,6 +779,16 @@ static void device_added(void *vptr, calldata_t *calldata)
+ 	const char *dev;
+ 	calldata_get_string(calldata, "device", &dev);
+ 
++	if (!*data->device_id) {
++		/* None was chosen because there was none, use this one */
++		obs_data_t *settings = obs_source_get_settings(data->source);
++		v4l2_defaults(settings);
++		if (*obs_data_get_string(settings, "device_id"))
++			v4l2_update(data, settings);
++		obs_data_release(settings);
++		return;
++	}
++
+ 	if (strcmp(data->device_id, dev))
+ 		return;
+ 
+@@ -817,7 +865,8 @@ static obs_properties_t *v4l2_properties(void *vptr)
  	obs_properties_t *ctrl_props = obs_properties_create();
  	obs_properties_add_group(props, "controls", obs_module_text("CameraCtrls"), OBS_GROUP_NORMAL, ctrl_props);
  
@@ -98,6 +1616,18 @@ index 56e92b95c..656261ff8 100644
  	v4l2_device_list(device_list, settings);
  	obs_data_release(settings);
  
+@@ -888,6 +937,11 @@ static void v4l2_init(struct v4l2_data *data)
+ 	uint32_t input_caps;
+ 	int fps_num, fps_denom;
+ 
++	if (!*data->device_id) {
++		blog(LOG_INFO, "There is no camera to capture from");
++		return;
++	}
++
+ 	blog(LOG_INFO, "Start capture from %s", data->device_id);
+ 	data->dev = v4l2_open(data->device_id, O_RDWR | O_NONBLOCK);
+ 	if (data->dev == -1) {
 diff --git a/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt b/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt
 index c1f95297f..68a7f208d 100644
 --- a/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt

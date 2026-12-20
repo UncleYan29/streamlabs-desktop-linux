@@ -50,7 +50,7 @@ stop_restarted() {
 trap "stop_app; stop_restarted" EXIT
 
 status=0
-env -u LD_LIBRARY_PATH OUT="$OUT" PORT="$PORT" APP_PID="$app" \
+env -u LD_LIBRARY_PATH OUT="$OUT" PROFILE="$PROFILE" PORT="$PORT" APP_PID="$app" \
   "$WORK/tools/node/bin/node" "$HERE/inspect.js" "$@" || status=$?
 echo "Profile: $PROFILE  Log: $OUT/app.log"
 exit "$status"

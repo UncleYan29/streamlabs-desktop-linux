@@ -576,7 +576,10 @@ export class Scene {
    * result also includes nested scenes
    */
   getNestedSources(options = { excludeScenes: false }): Source[] {
-    const sources = this.getNestedItems(options).map(sceneItem => sceneItem.getSource());
+    // A source can be missing for a moment while state syncs between windows
+    const sources = this.getNestedItems(options)
+      .map(sceneItem => this.sourcesService.views.getSource(sceneItem.sourceId))
+      .filter((source): source is Source => !!source);
     return uniqBy(sources, 'sourceId');
   }
 

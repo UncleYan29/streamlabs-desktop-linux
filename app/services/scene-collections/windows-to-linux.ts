@@ -6,8 +6,6 @@ import type { TSourceType } from 'services/sources';
  * What the user should know about a converted collection. All lists contain source names.
  */
 export interface ILinuxConversionReport {
-  /** Game captures, which show the whole display now */
-  gameCaptures: string[];
   /** Sources that need a device or window to be selected again */
   needSelection: string[];
   /** Sources and filters that have no Linux version */
@@ -51,6 +49,19 @@ function convertWebcam(settings: Dictionary<any>): ILinuxSource {
   return { type: 'v4l2_input', settings: linuxSettings, needsSelection: true };
 }
 
+function convertGameCapture(settings: Dictionary<any>): ILinuxSource {
+  const linuxSettings = { ...settings };
+  // Images of the Windows installation, the properties manager sets the ones of this one
+  Object.keys(settings)
+    .filter(name => /^(auto|window)_(placeholder|capture_rules)/.test(name))
+    .forEach(name => delete linuxSettings[name]);
+  return {
+    type: 'game_capture',
+    settings: linuxSettings,
+    needsSelection: settings.capture_mode === 'window',
+  };
+}
+
 /**
  * GDI+ stores the opacity in percent next to the color, Freetype in the highest byte of the color
  */
@@ -90,7 +101,7 @@ function convertText(settings: Dictionary<any>): ILinuxSource {
 function convertSource(type: string, settings: Dictionary<any>): ILinuxSource | undefined {
   switch (type) {
     case 'game_capture':
-      return captureDisplay(0);
+      return convertGameCapture(settings);
     case 'monitor_capture':
       return captureDisplay(settings.monitor, settings.capture_cursor !== false);
     case 'window_capture':
@@ -99,6 +110,7 @@ function convertSource(type: string, settings: Dictionary<any>): ILinuxSource | 
       // Captures a monitor, a window or a game, for example "monitor:0"
       const [kind, index] = String(settings.capture_source_list ?? '').split(':');
       if (kind === 'window') return { type: WINDOW_CAPTURE, settings: {}, needsSelection: true };
+      if (kind === 'game') return { type: 'game_capture', settings: {} };
       return captureDisplay(kind === 'monitor' ? index : 0);
     }
     case 'dshow_input':
@@ -120,7 +132,7 @@ function convertSource(type: string, settings: Dictionary<any>): ILinuxSource | 
  */
 export function convertCollectionToLinux(data: string, supported: ILinuxSupport) {
   const root = JSON.parse(data);
-  const report: ILinuxConversionReport = { gameCaptures: [], needSelection: [], removed: [] };
+  const report: ILinuxConversionReport = { needSelection: [], removed: [] };
   const removedSources = new Set<string>();
 
   const convertFilters = (owner: Dictionary<any>) => {
@@ -142,10 +154,11 @@ export function convertCollectionToLinux(data: string, supported: ILinuxSupport)
     const converted = convertSource(source.type, source.settings ?? {});
 
     if (converted) {
-      if (source.type === 'game_capture') report.gameCaptures.push(source.name);
       if (converted.needsSelection) report.needSelection.push(source.name);
       // Their hotkeys belong to the Windows source, except for audio: mute and push to talk
-      if (!converted.type.startsWith('pulse_')) delete source.hotkeys;
+      if (!converted.type.startsWith('pulse_') && converted.type !== source.type) {
+        delete source.hotkeys;
+      }
       source.type = converted.type;
       source.settings = converted.settings;
     } else if (!supported.sources.includes(source.type)) {

@@ -9,7 +9,7 @@ import {
   TObsValue,
 } from 'components/obs/inputs/ObsInput';
 import * as obs from '../../../obs-api';
-import { SourcesService } from 'services/sources';
+import { Source, SourcesService } from 'services/sources';
 import { Inject } from '../core/injector';
 import { AudioService, E_AUDIO_CHANNELS } from 'services/audio';
 import { WindowsService } from 'services/windows';
@@ -625,6 +625,15 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
     this.setSettings(categoryName, newSettings);
   }
 
+  /**
+   * The device of an audio source, or null if there is no source.
+   * Sources that still use the default device have no saved one.
+   */
+  private getAudioDeviceId(source?: Source): string | null {
+    if (!source) return null;
+    return source.getObsInput().settings['device_id'] || 'default';
+  }
+
   private getAudioSettingsFormData(OBSsettings: ISettingsSubCategory): ISettingsSubCategory[] {
     // Make sure we are working with the latest devices plugged into the system
     this.hardwareService.refreshDevices(true);
@@ -641,7 +650,7 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
       const deviceInd = channel;
 
       parameters.push({
-        value: source ? source.getObsInput().settings['device_id'] : null,
+        value: this.getAudioDeviceId(source),
         description: `${$t('Desktop Audio Device')} ${deviceInd}`,
         name: `Desktop Audio ${deviceInd > 1 ? deviceInd : ''}`.trim(),
         type: 'OBS_PROPERTY_LIST',
@@ -663,7 +672,7 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
       const deviceInd = channel - 2;
 
       parameters.push({
-        value: source ? source.getObsInput().settings['device_id'] : null,
+        value: this.getAudioDeviceId(source),
         description: `${$t('Mic/Auxiliary Device')} ${deviceInd}`,
         name: `Mic/Aux ${deviceInd > 1 ? deviceInd : ''}`.trim(),
         type: 'OBS_PROPERTY_LIST',
