@@ -1,0 +1,7 @@
+{
+  "name": "crash-handler",
+  "version": "1.2.30",
+  "description": "Linux stand-in for the Streamlabs crash handler. Watches local processes and uploads nothing.",
+  "license": "GPL-3.0",
+  "main": "main.js"
+}

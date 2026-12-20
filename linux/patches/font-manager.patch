@@ -1,0 +1,24 @@
+diff --git a/src/FontManagerLinux.cc b/src/FontManagerLinux.cc
+index f198496..be04212 100644
+--- a/src/FontManagerLinux.cc
++++ b/src/FontManagerLinux.cc
+@@ -46,6 +46,7 @@ FontWeight convertWeight(int weight)
+ 		return FontWeightBold;
+ 	case FC_WEIGHT_EXTRABOLD:
+ 		return FontWeightUltraBold;
++	case FC_WEIGHT_BLACK:
+ 	case FC_WEIGHT_ULTRABLACK:
+ 		return FontWeightHeavy;
+ 	default:
+@@ -107,8 +108,9 @@ FontWidth convertWidth(int width)
+ 
+ FontDescriptor *createFontDescriptor(FcPattern *pattern)
+ {
+-	FcChar8 *path, *psName, *family, *style;
+-	int weight, width, slant, spacing;
++	// Not every font has every property, and fontconfig leaves the output alone then
++	FcChar8 *path = (FcChar8 *)"", *psName = (FcChar8 *)"", *family = (FcChar8 *)"", *style = (FcChar8 *)"";
++	int weight = FC_WEIGHT_REGULAR, width = FC_WIDTH_NORMAL, slant = FC_SLANT_ROMAN, spacing = FC_PROPORTIONAL;
+ 
+ 	FcPatternGetString(pattern, FC_FILE, 0, &path);
+ 	FcPatternGetString(pattern, FC_POSTSCRIPT_NAME, 0, &psName);

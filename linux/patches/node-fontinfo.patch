@@ -1,0 +1,28 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1a54d8b..4ed626a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -49,6 +49,11 @@ elseif(APPLE)
+ 			-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+ 			-DCMAKE_INSTALL_PREFIX=${freetype2_INSTALL}
+ 	)
++else()
++	# Linux uses the freetype of the distribution
++	find_package(Freetype REQUIRED)
++	set_target_properties(Freetype::Freetype PROPERTIES IMPORTED_GLOBAL TRUE)
++	add_custom_target(freetype2)
+ endif()
+ 
+ set(freetype2_INCLUDE_DIRS ${freetype2_INSTALL}/include/freetype2)
+@@ -63,6 +68,11 @@ set(freetype2_DEBUG_LIBRARY
+ 	${freetype2_INSTALL}/lib/libfreetype${CMAKE_STATIC_LIBRARY_SUFFIX})
+ set(freetype2_RELEASE_LIBRARY
+ 	${freetype2_INSTALL}/lib/libfreetype${CMAKE_STATIC_LIBRARY_SUFFIX})
++ELSE()
++set(freetype2_INCLUDE_DIRS ${FREETYPE_INCLUDE_DIRS})
++set(freetype2_DEBUG_LIBRARY Freetype::Freetype)
++set(freetype2_RELEASE_LIBRARY Freetype::Freetype)
++set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+ ENDIF()
+ 
+ set(fontinfo_SOURCES

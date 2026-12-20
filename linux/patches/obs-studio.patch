@@ -1,0 +1,145 @@
+diff --git a/libobs/CMakeLists.txt b/libobs/CMakeLists.txt
+index 51e01801e..25a87f67b 100644
+--- a/libobs/CMakeLists.txt
++++ b/libobs/CMakeLists.txt
+@@ -400,3 +400,8 @@ set_target_properties_obs(
+ )
+ 
+ target_export(libobs)
++
++option(OBS_EXTERNAL_MODULE_PATHS "Do not scan the default plugin folders (the host adds its own)" OFF)
++if(OS_LINUX AND OBS_EXTERNAL_MODULE_PATHS)
++  target_compile_definitions(libobs PRIVATE OBS_EXTERNAL_MODULE_PATHS)
++endif()
+diff --git a/libobs/obs-module.c b/libobs/obs-module.c
+index e55bd084a..d8b47cc30 100644
+--- a/libobs/obs-module.c
++++ b/libobs/obs-module.c
+@@ -100,7 +100,7 @@ extern void reset_win32_symbol_paths(void);
+  * plugins themselves. Skipping them by name avoids inspecting/loading them. */
+ static bool is_excluded_module(const char *path)
+ {
+-	static const char *excluded_modules[] = {"libEGL", "libGLESv2", "chrome_elf",   "libcef",
++	static const char *excluded_modules[] = {"libvk_swiftshader", "libEGL", "libGLESv2", "chrome_elf",   "libcef",
+ 						 "Spout",  "SpoutDX",   "SpoutLibrary", "obs-browser-page"};
+ 
+ 	const char *file = strrchr(path, '/');
+diff --git a/libobs/obs-nix.c b/libobs/obs-nix.c
+index 65cd1251d..6cd1895b3 100644
+--- a/libobs/obs-nix.c
++++ b/libobs/obs-nix.c
+@@ -67,6 +67,12 @@ static const struct obs_nix_hotkeys_vtable *hotkeys_vtable = NULL;
+ 
+ void add_default_module_paths(void)
+ {
++#ifdef OBS_EXTERNAL_MODULE_PATHS
++	/* Streamlabs Desktop registers its own plugin folders. The defaults would
++	 * load the same plugins twice, or plugins of an OBS installed elsewhere. */
++	return;
++#endif
++
+ 	char *module_bin_path = os_get_executable_path_ptr("../" OBS_PLUGIN_PATH);
+ 	char *module_data_path = os_get_executable_path_ptr("../" OBS_DATA_PATH "/obs-plugins/%module%");
+ 
+diff --git a/libobs/obs.c b/libobs/obs.c
+index 91ba6a1d8..fc4ecdddf 100644
+--- a/libobs/obs.c
++++ b/libobs/obs.c
+@@ -2185,8 +2185,10 @@ struct obs_video_info *obs_create_video_info()
+ 
+ #ifdef _WIN32
+ 	ovi->graphics_module = "libobs-d3d11.dll";
+-#else
++#elif defined(__APPLE__)
+ 	ovi->graphics_module = "libobs-opengl.dylib";
++#else
++	ovi->graphics_module = "libobs-opengl.so";
+ #endif
+ 
+ 	ovi->base_width = 1280;
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index 78ffdc486..f43490084 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -62,7 +62,7 @@ add_obs_plugin(obs-filters)
+ add_obs_plugin(obs-libfdk)
+ add_obs_plugin(obs-nvenc PLATFORMS WINDOWS LINUX ARCHITECTURES x64 x86_64)
+ # Now it has a new name: https://github.com/DistroAV/DistroAV
+-add_obs_plugin(obs-ndi)
++add_obs_plugin(obs-ndi PLATFORMS WINDOWS MACOS)
+ add_obs_plugin(obs-outputs)
+ add_obs_plugin(
+     obs-qsv11
+diff --git a/plugins/linux-v4l2/v4l2-input.c b/plugins/linux-v4l2/v4l2-input.c
+index 56e92b95c..656261ff8 100644
+--- a/plugins/linux-v4l2/v4l2-input.c
++++ b/plugins/linux-v4l2/v4l2-input.c
+@@ -817,7 +817,8 @@ static obs_properties_t *v4l2_properties(void *vptr)
+ 	obs_properties_t *ctrl_props = obs_properties_create();
+ 	obs_properties_add_group(props, "controls", obs_module_text("CameraCtrls"), OBS_GROUP_NORMAL, ctrl_props);
+ 
+-	obs_data_t *settings = obs_source_get_settings(data->source);
++	/* data is NULL when the properties are requested by source id only */
++	obs_data_t *settings = data ? obs_source_get_settings(data->source) : obs_data_create();
+ 	v4l2_device_list(device_list, settings);
+ 	obs_data_release(settings);
+ 
+diff --git a/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt b/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt
+index c1f95297f..68a7f208d 100644
+--- a/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt
++++ b/plugins/obs-ffmpeg/ffmpeg-mux/CMakeLists.txt
+@@ -17,3 +17,8 @@ target_link_libraries(
+ target_compile_definitions(obs-ffmpeg-mux PRIVATE $<$<BOOL:${ENABLE_FFMPEG_MUX_DEBUG}>:ENABLE_FFMPEG_MUX_DEBUG>)
+ 
+ set_target_properties_obs(obs-ffmpeg-mux PROPERTIES FOLDER plugins/obs-ffmpeg)
++
++if(OS_LINUX)
++  # Streamlabs Desktop ships libobs next to this helper instead of in a system path
++  set_target_properties(obs-ffmpeg-mux PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
++endif()
+diff --git a/plugins/obs-qsv11/QSV_Encoder.cpp b/plugins/obs-qsv11/QSV_Encoder.cpp
+index bae231f5c..5906ca5cc 100644
+--- a/plugins/obs-qsv11/QSV_Encoder.cpp
++++ b/plugins/obs-qsv11/QSV_Encoder.cpp
+@@ -64,9 +64,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <string>
+ #include <atomic>
+ 
++#ifdef _WIN32
+ #include <dxgi.h>
+ #include <d3d11.h>
+ #include <wrl/client.h>
++#endif
+ 
+ #define do_log(level, format, ...) \
+ 	blog(level, "[qsv encoder: '%s'] " format, "msdk_impl", ##__VA_ARGS__)
+@@ -75,6 +77,7 @@ mfxIMPL impl = MFX_IMPL_HARDWARE_ANY;
+ mfxVersion ver = {{0, 1}}; // for backward compatibility
+ std::atomic<bool> is_active{false};
+ 
++#ifdef _WIN32
+ bool prefer_current_or_igpu_enc(int *iGPUIndex)
+ {
+ 	IDXGIAdapter *pAdapter;
+@@ -172,6 +175,7 @@ bool prefer_current_or_igpu_enc(int *iGPUIndex)
+ 
+ 	return hasCurrent || (hasIGPU && hasDGPU);
+ }
++#endif
+ 
+ void qsv_encoder_version(unsigned short *major, unsigned short *minor)
+ {
+diff --git a/plugins/obs-qsv11/obs-qsv11-plugin-main.c b/plugins/obs-qsv11/obs-qsv11-plugin-main.c
+index 4150bf344..36d65e892 100644
+--- a/plugins/obs-qsv11/obs-qsv11-plugin-main.c
++++ b/plugins/obs-qsv11/obs-qsv11-plugin-main.c
+@@ -54,7 +54,9 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+ #include <obs-module.h>
++#ifdef _WIN32
+ #include <windows.h>
++#endif
+ 
+ #include "common_utils.h"
+ 

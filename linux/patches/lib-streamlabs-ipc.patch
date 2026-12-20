@@ -1,0 +1,557 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ef78ad1..492a067 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -71,7 +71,7 @@ IF (WIN32)
+ 		"${PROJECT_SOURCE_DIR}/source/windows/ipc-socket-win.hpp"
+ 		"${PROJECT_SOURCE_DIR}/source/windows/ipc-socket-win.cpp"
+ 	)
+-ELSEIF(APPLE)
++ELSEIF(UNIX) # macOS and Linux share the POSIX backend
+     SET(lib-streamlabs-ipc_SOURCES_APPLE
+ 		"${PROJECT_SOURCE_DIR}/source/apple/semaphore.hpp"
+ 		"${PROJECT_SOURCE_DIR}/source/apple/semaphore.cpp"
+@@ -156,8 +156,8 @@ IF(WIN32)
+ 		lib-streamlabs-ipc_SOURCES
+ 		${lib-streamlabs-ipc_SOURCES_WINDOWS}
+ 	)
+-ELSEIF(APPLE)
+-	# MacOSX
++ELSEIF(UNIX)
++	# macOS and Linux
+ 	LIST(
+ 		APPEND
+ 		lib-streamlabs-ipc_SOURCES
+@@ -184,6 +184,9 @@ ADD_LIBRARY(${PROJECT_NAME} STATIC
+ 	${lib-streamlabs-ipc_SOURCES}
+ )
+ 
++# The addon is a shared object, so the archive it links must be relocatable
++set_target_properties(${PROJECT_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
+ # Linking
+ TARGET_LINK_LIBRARIES(${PROJECT_NAME}
+ 	${lib-streamlabs-ipc_LIBRARIES}
+diff --git a/include/ipc-client.hpp b/include/ipc-client.hpp
+index ca932cd..812575b 100644
+--- a/include/ipc-client.hpp
++++ b/include/ipc-client.hpp
+@@ -17,6 +17,8 @@
+ ******************************************************************************/
+ 
+ #pragma once
++#include <atomic>
++#include <chrono>
+ #include <functional>
+ #include <string>
+ #include <memory>
+@@ -31,6 +33,12 @@ extern int64_t g_cbid;
+ typedef void (*call_on_freeze_t)(const std::string &app_state_path, const std::string &call_name, int total_time, int obs_time);
+ 
+ namespace ipc {
++#ifdef __linux__
++// Lets the client notice that the server died: a FIFO reports no error while
++// this process still holds it open. Calls fail once the check returns false.
++void set_server_alive_check(std::function<bool()> check);
++#endif
++
+ class client {
+ public:
+ 	using call_on_disconnect_t = std::function<void()>;
+diff --git a/include/ipc-server.hpp b/include/ipc-server.hpp
+index ff91959..d3dc778 100644
+--- a/include/ipc-server.hpp
++++ b/include/ipc-server.hpp
+@@ -50,7 +50,7 @@ class server {
+ 	std::mutex m_sockets_mtx;
+ #ifdef WIN32
+ 	std::list<std::shared_ptr<ipc::socket>> m_sockets;
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	std::list<std::shared_ptr<ipc::socket>> m_sockets;
+ #endif
+ 	std::string m_socketPath = "";
+@@ -60,7 +60,7 @@ class server {
+ 	std::mutex m_clients_mtx;
+ #ifdef WIN32
+ 	std::map<std::shared_ptr<ipc::socket>, std::shared_ptr<server_instance>> m_clients;
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	std::map<std::shared_ptr<ipc::socket>, std::shared_ptr<server_instance>> m_clients;
+ #endif
+ 
+@@ -82,7 +82,7 @@ class server {
+ #ifdef WIN32
+ 	void spawn_client(std::shared_ptr<ipc::socket> socket);
+ 	void kill_client(std::shared_ptr<ipc::socket> socket);
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	void spawn_client(std::shared_ptr<ipc::socket> socket);
+ 	void kill_client(std::shared_ptr<ipc::socket> socket);
+ #endif
+@@ -91,7 +91,7 @@ public:
+ 	server();
+ 	~server();
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	std::queue<void *> display_actions;
+ 	std::mutex display_lock;
+ #endif
+diff --git a/include/ipc-value.hpp b/include/ipc-value.hpp
+index d9a11b5..b38bb08 100644
+--- a/include/ipc-value.hpp
++++ b/include/ipc-value.hpp
+@@ -17,6 +17,8 @@
+ ******************************************************************************/
+ 
+ #pragma once
++#include <cstdint>
++#include <cstring>
+ #include <inttypes.h>
+ #include <string>
+ #include <vector>
+@@ -38,7 +40,7 @@ enum class type : uint32_t {
+ };
+ 
+ struct value {
+-	type type;
++	ipc::type type;
+ 	union {
+ 		float fp32;
+ 		double fp64;
+diff --git a/include/ipc.hpp b/include/ipc.hpp
+index e360471..eb174f3 100644
+--- a/include/ipc.hpp
++++ b/include/ipc.hpp
+@@ -18,6 +18,7 @@
+ 
+ #pragma once
+ #include "ipc-value.hpp"
++#include <cstdint>
+ #include <string>
+ #include <vector>
+ #include <map>
+@@ -83,7 +84,7 @@ public:
+ 
+ namespace message {
+ struct function_call {
+-	ipc::value uid = ipc::value(0ull);
++	ipc::value uid = ipc::value(uint64_t(0));
+ 	ipc::value class_name = ipc::value("");
+ 	ipc::value function_name = ipc::value("");
+ 	std::vector<ipc::value> arguments;
+@@ -94,7 +95,7 @@ struct function_call {
+ };
+ 
+ struct function_reply {
+-	ipc::value uid = ipc::value(0ull);
++	ipc::value uid = ipc::value(uint64_t(0));
+ 	ipc::value obs_call_duration_ms = ipc::value(std::uint32_t(0u));
+ 	std::vector<ipc::value> values;
+ 	ipc::value error = ipc::value("");
+diff --git a/source/apple/ipc-client-osx.cpp b/source/apple/ipc-client-osx.cpp
+index 9dce397..d33a5e3 100644
+--- a/source/apple/ipc-client-osx.cpp
++++ b/source/apple/ipc-client-osx.cpp
+@@ -3,7 +3,7 @@
+ 
+ call_return_t g_fn = NULL;
+ void *g_data = NULL;
+-int64_t g_cbid = NULL;
++int64_t g_cbid = 0;
+ 
+ std::shared_ptr<ipc::client> ipc::client::create(const std::string &socketPath, call_on_disconnect_t)
+ {
+@@ -92,6 +92,13 @@ bool ipc::client_osx::call(const std::string &cname, const std::string &fname, s
+ 
+ 	while (ec == os::error::Error) {
+ 		ec = (os::error)m_socket->write(buf.data(), buf.size(), REQUEST);
++#ifdef __linux__
++		if (ec == os::error::Error && !ipc::is_server_alive()) {
++			cancel(cbid);
++			sem_post(m_writer_sem);
++			return false;
++		}
++#endif
+ 		if (ec == os::error::Error)
+ 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+ 	}
+@@ -102,6 +109,14 @@ bool ipc::client_osx::call(const std::string &cname, const std::string &fname, s
+ 
+ 	buffer.resize(sizeof(ipc_size_t));
+ 	ec = (os::error)m_socket->read(buffer.data(), buffer.size(), true, REPLY);
++#ifdef __linux__
++	if (ec != os::error::Success) {
++		// The server died before it replied.
++		cancel(cbid);
++		sem_post(m_writer_sem);
++		return false;
++	}
++#endif
+ 	read_callback_init(ec, buffer.size());
+ 	return true;
+ }
+diff --git a/source/apple/ipc-socket-osx.cpp b/source/apple/ipc-socket-osx.cpp
+index 999b12b..5f58983 100644
+--- a/source/apple/ipc-socket-osx.cpp
++++ b/source/apple/ipc-socket-osx.cpp
+@@ -1,3 +1,4 @@
++#include <stdexcept>
+ #include "ipc-socket-osx.hpp"
+ #include "ipc.hpp"
+ 
+@@ -5,6 +6,56 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ 
++#ifdef __linux__
++#include <mutex>
++#include <poll.h>
++
++static std::mutex g_alive_mutex;
++static std::function<bool()> g_alive_check;
++
++void ipc::set_server_alive_check(std::function<bool()> check)
++{
++	std::lock_guard<std::mutex> lock(g_alive_mutex);
++	g_alive_check = std::move(check);
++}
++
++bool ipc::is_server_alive()
++{
++	std::lock_guard<std::mutex> lock(g_alive_mutex);
++	return !g_alive_check || g_alive_check();
++}
++
++// Opens the request FIFO without blocking forever when the server is gone.
++static int open_request_writer(const std::string &path)
++{
++	for (;;) {
++		const int fd = open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
++		if (fd >= 0) {
++			fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
++			return fd;
++		}
++		if ((errno != ENXIO && errno != EINTR) || !ipc::is_server_alive())
++			return -1;
++		std::this_thread::sleep_for(std::chrono::milliseconds(1));
++	}
++}
++
++// Waits for reply data, checking on the server while there is none.
++static bool wait_for_reply(int fd)
++{
++	for (;;) {
++		pollfd entry = {fd, POLLIN, 0};
++		const int ready = poll(&entry, 1, 250);
++		if (ready > 0)
++			return true;
++		if (ready < 0 && errno != EINTR)
++			return false;
++		if (!ipc::is_server_alive())
++			return false;
++	}
++}
++#endif
++
+ static int open_fifo(const std::string &path, int flags)
+ {
+ 	int fd;
+@@ -31,11 +82,11 @@ os::apple::socket_osx::socket_osx(os::create_only_t, const std::string name)
+ 
+ 	remove(name_req.c_str());
+ 	if (mkfifo(name_req.c_str(), S_IRUSR | S_IWUSR) < 0)
+-		throw std::exception((const std::exception &)"Could not create request pipe");
++		throw std::runtime_error("Could not create request pipe");
+ 
+ 	remove(name_rep.c_str());
+ 	if (mkfifo(name_rep.c_str(), S_IRUSR | S_IWUSR) < 0)
+-		throw std::exception((const std::exception &)"Could not create reply pipe");
++		throw std::runtime_error("Could not create reply pipe");
+ 
+ 	created = true;
+ }
+@@ -94,6 +145,10 @@ uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is
+ 	const auto cancelled = [this, t] { return t == REQUEST && request_cancelled.load(); };
+ 	size_t offset = 0;
+ 	while (offset < buffer_length && !cancelled()) {
++#ifdef __linux__
++		if (t == REPLY && !wait_for_reply(fd_read))
++			break;
++#endif
+ 		const ssize_t count = ::read(fd_read, buffer + offset, buffer_length - offset);
+ 		if (count < 0 && errno == EINTR)
+ 			continue;
+@@ -113,7 +168,11 @@ uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is
+ 
+ uint32_t os::apple::socket_osx::write(const char *buffer, size_t buffer_length, SocketType t)
+ {
++#ifdef __linux__
++	const int fd = t == REQUEST ? open_request_writer(name_req) : open_fifo(name_rep, O_WRONLY | O_CLOEXEC);
++#else
+ 	const int fd = open_fifo(t == REQUEST ? name_req : name_rep, O_WRONLY | O_DSYNC);
++#endif
+ 	if (fd < 0)
+ 		return static_cast<uint32_t>(os::error::Error);
+ 
+diff --git a/source/apple/ipc-socket-osx.hpp b/source/apple/ipc-socket-osx.hpp
+index efb80d4..6ca20b9 100644
+--- a/source/apple/ipc-socket-osx.hpp
++++ b/source/apple/ipc-socket-osx.hpp
+@@ -5,11 +5,20 @@
+ #include "async_request.hpp"
+ 
+ #include <atomic>
++#include <functional>
++#include <string>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include <thread>
+ 
++#ifdef __linux__
++namespace ipc {
++void set_server_alive_check(std::function<bool()> check);
++bool is_server_alive();
++}
++#endif
++
+ enum SocketType : uint8_t { REQUEST, REPLY };
+ 
+ namespace os {
+diff --git a/source/apple/named-pipe.cpp b/source/apple/named-pipe.cpp
+index 3012e08..a591bfe 100644
+--- a/source/apple/named-pipe.cpp
++++ b/source/apple/named-pipe.cpp
+@@ -1,3 +1,4 @@
++#include <stdexcept>
+ #include "named-pipe.hpp"
+ #include <errno.h>
+ 
+@@ -11,21 +12,21 @@ os::apple::named_pipe::named_pipe(os::create_only_t, const std::string name)
+ 	remove(name_req.c_str());
+ 	std::cout << "Server create request pipe" << std::endl;
+ 	if (mkfifo(name_req.c_str(), S_IRUSR | S_IWUSR) < 0)
+-		throw std::exception((const std::exception &)"Could not create request pipe");
++		throw std::runtime_error("Could not create request pipe");
+ 	remove(name_rep.c_str());
+ 	std::cout << "Server create reply pipe" << std::endl;
+ 	if (mkfifo(name_rep.c_str(), S_IRUSR | S_IWUSR) < 0)
+-		throw std::exception((const std::exception &)"Could not create reply pipe");
++		throw std::runtime_error("Could not create reply pipe");
+ 
+ 	std::cout << "Server open read request pipe" << std::endl;
+ 	file_req = open(name_req.c_str(), O_RDONLY | O_NONBLOCK);
+ 	if (file_req < 0)
+-		throw std::exception((const std::exception &)"Could not open reader request pipe");
++		throw std::runtime_error("Could not open reader request pipe");
+ 
+ 	std::cout << "Server open write reply pipe" << std::endl;
+ 	file_rep = open(name_rep.c_str(), O_WRONLY | O_DSYNC);
+ 	if (file_rep < 0)
+-		throw std::exception((const std::exception &)"Could not open write reply pipe");
++		throw std::runtime_error("Could not open write reply pipe");
+ 
+ 	created = true;
+ }
+@@ -39,12 +40,12 @@ os::apple::named_pipe::named_pipe(os::open_only_t, const std::string name)
+ 	std::cout << "Client open read reply pipe" << std::endl;
+ 	file_rep = open(name_rep.c_str(), O_RDONLY | O_NONBLOCK);
+ 	if (file_rep < 0)
+-		throw std::exception((const std::exception &)"Could not open reader reply pipe");
++		throw std::runtime_error("Could not open reader reply pipe");
+ 
+ 	std::cout << "Client open write request pipe" << std::endl;
+ 	file_req = open(name_req.c_str(), O_WRONLY | O_DSYNC);
+ 	if (file_req < 0)
+-		throw std::exception((const std::exception &)"Could not open write request pipe");
++		throw std::runtime_error("Could not open write request pipe");
+ 
+ 	connected = true;
+ }
+diff --git a/source/apple/semaphore.cpp b/source/apple/semaphore.cpp
+index 90bcbc5..028246a 100644
+--- a/source/apple/semaphore.cpp
++++ b/source/apple/semaphore.cpp
+@@ -1,13 +1,29 @@
+ #include "semaphore.hpp"
+ 
++#include <atomic>
+ #include <cerrno>
++#include <string>
++#include <unistd.h>
+ 
+ sem_t *os::apple::create_semaphore(const std::string &name, unsigned int initial_count)
+ {
+ 	sem_t *sem;
++#ifdef __linux__
++	// glibc rejects names with a slash after the first character, and names are
++	// shared by every process of the user. These semaphores never leave the
++	// process, so use a unique name and drop it as soon as the handle is open.
++	static std::atomic<uint64_t> counter{0};
++	const std::string unique_name = "/slobs-ipc-" + std::to_string(getpid()) + "-" + std::to_string(counter.fetch_add(1));
++	do {
++		sem = sem_open(unique_name.c_str(), O_CREAT | O_EXCL, 0600, initial_count);
++	} while (sem == SEM_FAILED && errno == EINTR);
++	if (sem != SEM_FAILED)
++		sem_unlink(unique_name.c_str());
++#else
+ 	do {
+ 		sem = sem_open(name.c_str(), O_CREAT | O_EXCL, 0644, initial_count);
+ 	} while (sem == SEM_FAILED && errno == EINTR);
++#endif
+ 	return sem;
+ }
+ 
+diff --git a/source/ipc-server.cpp b/source/ipc-server.cpp
+index a11d716..3674619 100644
+--- a/source/ipc-server.cpp
++++ b/source/ipc-server.cpp
+@@ -23,7 +23,7 @@
+ 
+ #ifdef WIN32
+ #include "windows/ipc-socket-win.hpp"
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ #include "apple/ipc-socket-osx.hpp"
+ #endif
+ void ipc::server::watcher()
+@@ -35,7 +35,7 @@ void ipc::server::watcher()
+ 		std::shared_ptr<os::async_op> op;
+ #ifdef WIN32
+ 		std::shared_ptr<ipc::socket> socket;
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 		std::shared_ptr<ipc::socket> socket;
+ #endif
+ 		std::chrono::high_resolution_clock::time_point start;
+@@ -55,7 +55,7 @@ void ipc::server::watcher()
+ 
+ #ifdef WIN32
+ 	std::map<std::shared_ptr<ipc::socket>, pending_accept> pa_map;
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	std::map<std::shared_ptr<ipc::socket>, pending_accept> pa_map;
+ #endif
+ 
+@@ -86,7 +86,7 @@ void ipc::server::watcher()
+ 						// There was no client waiting to connect, but there might be one in the future.
+ 						pa_map.insert_or_assign(socket, pa);
+ 					}
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 					ec = socket->accept(pa.op,
+ 							    std::bind(&pending_accept::accept_client_cb, &pa, std::placeholders::_1, std::placeholders::_2));
+ 					if (ec == os::error::Success) {
+@@ -101,7 +101,7 @@ void ipc::server::watcher()
+ 		std::vector<os::waitable *> waits;
+ #ifdef WIN32
+ 		std::vector<std::shared_ptr<ipc::socket>> idx_to_socket;
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 		std::vector<std::shared_ptr<ipc::socket>> idx_to_socket;
+ #endif
+ 		for (auto kv : pa_map) {
+@@ -140,7 +140,7 @@ void ipc::server::kill_client(std::shared_ptr<ipc::socket> socket)
+ }
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ void ipc::server::spawn_client(std::shared_ptr<ipc::socket> socket)
+ {
+ 	std::cout << "Server - spawn_client" << std::endl;
+@@ -191,7 +191,7 @@ void ipc::server::initialize(std::string socketPath)
+ 		std::unique_lock<std::mutex> ul(m_sockets_mtx);
+ 		m_sockets.insert(m_sockets.end(), std::make_shared<os::windows::socket_win>(os::create_only, socketPath, 255, os::windows::pipe_type::Byte,
+ 											    os::windows::pipe_read_mode::Byte, true));
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 		std::unique_lock<std::mutex> ul(m_sockets_mtx);
+ 		m_sockets.insert(m_sockets.end(), std::make_shared<os::apple::socket_osx>(os::create_only, socketPath));
+ #endif
+diff --git a/source/ipc-value.cpp b/source/ipc-value.cpp
+index 88e5ab4..bd0e828 100644
+--- a/source/ipc-value.cpp
++++ b/source/ipc-value.cpp
+@@ -16,6 +16,7 @@
+ 
+ ******************************************************************************/
+ 
++#include <stdexcept>
+ #include "ipc-value.hpp"
+ #include <iostream>
+ 
+@@ -111,7 +112,7 @@ size_t ipc::value::serialize(std::vector<char> &buf, size_t offset)
+ 	size_t buf_size = buf.size() - offset;
+ 	size_t full_size = size();
+ 	if (buf_size < full_size) {
+-		throw std::exception((const std::exception &)"Value serialization failed, buffer too small");
++		throw std::runtime_error("Value serialization failed, buffer too small");
+ 	}
+ 	size_t noffset = offset;
+ 	reinterpret_cast<uint32_t &>(buf[noffset]) = (uint32_t)this->type;
+diff --git a/source/ipc.cpp b/source/ipc.cpp
+index b2b0557..b831a39 100644
+--- a/source/ipc.cpp
++++ b/source/ipc.cpp
+@@ -16,6 +16,7 @@
+ 
+ ******************************************************************************/
+ 
++#include <stdexcept>
+ #include "ipc.hpp"
+ #include <sstream>
+ #include <iostream>
+@@ -138,7 +139,7 @@ size_t ipc::message::function_call::size()
+ size_t ipc::message::function_call::serialize(std::vector<char> &buf, size_t offset)
+ {
+ 	if ((buf.size() - offset) < size()) {
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 	size_t noffset = offset;
+ 
+@@ -165,14 +166,14 @@ size_t ipc::message::function_call::deserialize(std::vector<char> &buf, size_t o
+ 
+ 	if ((buf.size() - offset) < sizeof(size_t)) {
+ 		abort();
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 
+ 	size_t size = reinterpret_cast<const size_t &>(buf[offset]);
+ 	// std::cout << "size deserialized call: " << size << std::endl;
+ 	if ((buf.size() - offset) < size) {
+ 		abort();
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 	size_t noffset = offset + sizeof(size_t);
+ 	noffset += uid.deserialize(buf, noffset);
+@@ -205,7 +206,7 @@ size_t ipc::message::function_reply::size()
+ size_t ipc::message::function_reply::serialize(std::vector<char> &buf, size_t offset)
+ {
+ 	if ((buf.size() - offset) < size()) {
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 	size_t noffset = offset;
+ 
+@@ -229,13 +230,13 @@ size_t ipc::message::function_reply::serialize(std::vector<char> &buf, size_t of
+ size_t ipc::message::function_reply::deserialize(std::vector<char> &buf, size_t offset)
+ {
+ 	if ((buf.size() - offset) < sizeof(size_t)) {
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 
+ 	size_t size = reinterpret_cast<const size_t &>(buf[offset]);
+ 
+ 	if ((buf.size() - offset) < size) {
+-		throw std::exception((const std::exception &)"Buffer too small");
++		throw std::runtime_error("Buffer too small");
+ 	}
+ 	size_t noffset = offset + sizeof(size_t);
+ 

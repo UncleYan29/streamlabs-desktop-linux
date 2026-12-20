@@ -1,0 +1,499 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dc15cbd..f6e14d4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -46,6 +46,9 @@ IF (WIN32)
+ 	list(APPEND PROJECT_SOURCE "${PROJECT_SOURCE_DIR}/source/hook-win.cpp")
+ ELSEIF (APPLE)
+ 	list(APPEND PROJECT_SOURCE "${PROJECT_SOURCE_DIR}/source/hook-osx.cpp")
++ELSEIF (UNIX)
++	list(APPEND PROJECT_SOURCE "${PROJECT_SOURCE_DIR}/source/hook-linux.cpp")
++	list(APPEND PROJECT_LIBRARIES X11 Xi pthread)
+ ENDIF ()
+ 
+ SET(PROJECT_INCLUDE_PATHS
+@@ -121,6 +124,10 @@ if(WIN32)
+ 		-D_UNICODE)
+ endif()
+ 
++if(UNIX AND NOT APPLE)
++	set_target_properties(${PROJECT_NAME} PROPERTIES CXX_STANDARD 17)
++endif()
++
+ SET_TARGET_PROPERTIES(
+ 	${PROJECT_NAME}
+ 	PROPERTIES
+diff --git a/source/hook-linux.cpp b/source/hook-linux.cpp
+new file mode 100644
+index 0000000..ed7edaf
+--- /dev/null
++++ b/source/hook-linux.cpp
+@@ -0,0 +1,468 @@
++/******************************************************************************
++    Copyright (C) 2016-2020 by Streamlabs (General Workings Inc)
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 2 of the License, or
++    (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++******************************************************************************/
++
++
++// Global hotkeys on X11. XInput2 raw events arrive for every key whichever window
++// has focus, and unlike XGrabKey they leave the key usable in other programs.
++// A Wayland session only reports keys typed into XWayland windows.
++
++#include "hook.h"
++
++#include <X11/Xlib.h>
++#include <X11/extensions/XInput2.h>
++#include <linux/input-event-codes.h>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++#include <bitset>
++#include <cerrno>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <tuple>
++#include <utility>
++
++namespace {
++
++// X11 keycodes are evdev codes shifted by 8. Mouse buttons get their own range.
++constexpr int kKeycodeOffset = 8;
++constexpr int kMouseBase = 256;
++constexpr int kInputCount = kMouseBase + 32;
++using InputState = std::bitset<kInputCount>;
++
++constexpr int key(int evdevCode)
++{
++	return evdevCode + kKeycodeOffset;
++}
++
++constexpr int mouse(int button)
++{
++	return kMouseBase + button;
++}
++
++using Keys = std::pair<int, int>; // two physical keys that count as one, or {key, 0}
++
++// Names are KeyboardEvent.code values plus the aliases the Windows version accepts
++const std::map<std::string, Keys> &keyMap()
++{
++	static const std::map<std::string, Keys> map = [] {
++		const Keys shift{key(KEY_LEFTSHIFT), key(KEY_RIGHTSHIFT)};
++		const Keys control{key(KEY_LEFTCTRL), key(KEY_RIGHTCTRL)};
++		const Keys alt{key(KEY_LEFTALT), key(KEY_RIGHTALT)};
++		const Keys meta{key(KEY_LEFTMETA), key(KEY_RIGHTMETA)};
++
++		std::map<std::string, Keys> m = {
++			{"LeftMouseButton", {mouse(1), 0}},
++			{"MiddleMouseButton", {mouse(2), 0}},
++			{"RightMouseButton", {mouse(3), 0}},
++			{"X1MouseButton", {mouse(8), 0}},
++			{"X2MouseButton", {mouse(9), 0}},
++			{"Shift", shift},
++			{"Control", control},
++			{"CommandOrControl", control},
++			{"Alt", alt},
++			{"Command", meta},
++		};
++
++		const std::pair<const char *, int> single[] = {
++			{"ShiftLeft", KEY_LEFTSHIFT},
++			{"ShiftRight", KEY_RIGHTSHIFT},
++			{"ControlLeft", KEY_LEFTCTRL},
++			{"ControlRight", KEY_RIGHTCTRL},
++			{"LeftCommandOrControl", KEY_LEFTCTRL},
++			{"RightCommandOrControl", KEY_RIGHTCTRL},
++			{"AltLeft", KEY_LEFTALT},
++			{"AltRight", KEY_RIGHTALT},
++			{"LeftMenu", KEY_LEFTALT},
++			{"RightMenu", KEY_RIGHTALT},
++			{"MetaLeft", KEY_LEFTMETA},
++			{"MetaRight", KEY_RIGHTMETA},
++			{"OSLeft", KEY_LEFTMETA},
++			{"OSRight", KEY_RIGHTMETA},
++			{"LeftCommand", KEY_LEFTMETA},
++			{"RightCommand", KEY_RIGHTMETA},
++			{"ContextMenu", KEY_COMPOSE},
++			{"Menu", KEY_COMPOSE},
++			{"Apps", KEY_COMPOSE},
++			{"Escape", KEY_ESC},
++			{"Backspace", KEY_BACKSPACE},
++			{"Tab", KEY_TAB},
++			{"Enter", KEY_ENTER},
++			{"Space", KEY_SPACE},
++			{"Pause", KEY_PAUSE},
++			{"Capital", KEY_CAPSLOCK},
++			{"CapsLock", KEY_CAPSLOCK},
++			{"NumLock", KEY_NUMLOCK},
++			{"ScrollLock", KEY_SCROLLLOCK},
++			{"PageUp", KEY_PAGEUP},
++			{"PageDown", KEY_PAGEDOWN},
++			{"Home", KEY_HOME},
++			{"End", KEY_END},
++			{"Left", KEY_LEFT},
++			{"Right", KEY_RIGHT},
++			{"Up", KEY_UP},
++			{"Down", KEY_DOWN},
++			{"ArrowLeft", KEY_LEFT},
++			{"ArrowRight", KEY_RIGHT},
++			{"ArrowUp", KEY_UP},
++			{"ArrowDown", KEY_DOWN},
++			{"Insert", KEY_INSERT},
++			{"Delete", KEY_DELETE},
++			{"Print", KEY_SYSRQ},
++			{"Snapshot", KEY_SYSRQ},
++			{"PrintScreen", KEY_SYSRQ},
++			{"Help", KEY_HELP},
++			{"Sleep", KEY_SLEEP},
++			{"Semicolon", KEY_SEMICOLON},
++			{"Equal", KEY_EQUAL},
++			{"Comma", KEY_COMMA},
++			{"Minus", KEY_MINUS},
++			{"Period", KEY_DOT},
++			{"Slash", KEY_SLASH},
++			{"Backquote", KEY_GRAVE},
++			{"BracketLeft", KEY_LEFTBRACE},
++			{"Backslash", KEY_BACKSLASH},
++			{"BracketRight", KEY_RIGHTBRACE},
++			{"Quote", KEY_APOSTROPHE},
++			{"IntlBackslash", KEY_102ND},
++			{"NumpadMultiply", KEY_KPASTERISK},
++			{"NumpadDivide", KEY_KPSLASH},
++			{"NumpadAdd", KEY_KPPLUS},
++			{"NumpadSubtract", KEY_KPMINUS},
++			{"NumpadDecimal", KEY_KPDOT},
++			{"NumpadEnter", KEY_KPENTER},
++			{"Separator", KEY_KPCOMMA},
++			{"MediaPlayPause", KEY_PLAYPAUSE},
++			{"MediaTrackPrevious", KEY_PREVIOUSSONG},
++			{"MediaTrackNext", KEY_NEXTSONG},
++			{"MediaStop", KEY_STOPCD},
++		};
++		for (const auto &[name, code] : single)
++			m[name] = {key(code), 0};
++
++		const int letters[] = {KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,
++				       KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z};
++		for (int i = 0; i < 26; i++) {
++			const std::string letter(1, static_cast<char>('A' + i));
++			m["Key" + letter] = m[letter] = {key(letters[i]), 0};
++		}
++
++		const int numpad[] = {KEY_KP0, KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4, KEY_KP5, KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9};
++		for (int i = 0; i < 10; i++) {
++			const std::string digit = std::to_string(i);
++			m["Digit" + digit] = m[digit] = {key(i == 0 ? KEY_0 : KEY_1 + i - 1), 0};
++			m["Numpad" + digit] = {key(numpad[i]), 0};
++		}
++
++		for (int i = 1; i <= 24; i++)
++			m["F" + std::to_string(i)] = {key(i <= 10 ? KEY_F1 + i - 1 : i <= 12 ? KEY_F11 + i - 11 : KEY_F13 + i - 13), 0};
++
++		return m;
++	}();
++	return map;
++}
++
++struct Binding {
++	Keys key;
++	bool shift, ctrl, alt, meta;
++
++	bool operator<(const Binding &other) const
++	{
++		return std::tie(key, shift, ctrl, alt, meta) < std::tie(other.key, other.shift, other.ctrl, other.alt, other.meta);
++	}
++};
++
++using Callback = std::shared_ptr<Napi::FunctionReference>;
++
++struct Hotkey {
++	Callback down, up;
++	bool wasDown = false;
++};
++
++struct HotkeyEvent {
++	Binding binding;
++	bool down;
++	uint64_t run;
++};
++
++std::mutex g_mutex; // guards g_hotkeys and g_run
++std::map<Binding, Hotkey> g_hotkeys;
++uint64_t g_run = 0; // changes on every start and stop, so late events are dropped
++
++std::thread g_worker;
++int g_stopEvent = -1;
++
++void dispatch(Napi::Env env, Napi::Function, std::nullptr_t *, HotkeyEvent *data)
++{
++	std::unique_ptr<HotkeyEvent> event(data);
++	if (!env || !event)
++		return;
++
++	Callback callback;
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		auto it = g_hotkeys.find(event->binding);
++		if (event->run != g_run || it == g_hotkeys.end())
++			return;
++		callback = event->down ? it->second.down : it->second.up;
++	}
++	if (callback)
++		callback->Call({});
++}
++
++using Dispatcher = Napi::TypedThreadSafeFunction<std::nullptr_t, HotkeyEvent, dispatch>;
++
++bool isDown(const InputState &state, const Keys &keys)
++{
++	return state[keys.first] || (keys.second && state[keys.second]);
++}
++
++// A hotkey starts only with exactly its own modifiers, and ends when one of its keys is released
++bool isActive(const Binding &binding, const InputState &state, bool wasDown)
++{
++	if (!isDown(state, binding.key))
++		return false;
++
++	const std::pair<const char *, bool> modifiers[] = {
++		{"Shift", binding.shift},
++		{"Control", binding.ctrl},
++		{"Alt", binding.alt},
++		{"Command", binding.meta},
++	};
++	for (const auto &[name, wanted] : modifiers) {
++		const Keys &keys = keyMap().at(name);
++		const bool pressed = isDown(state, keys);
++		if (wanted && !pressed)
++			return false;
++		// A modifier can itself be the key that was bound
++		const bool isOwnKey = binding.key.first == keys.first || binding.key.first == keys.second;
++		if (!wanted && pressed && !wasDown && !isOwnKey)
++			return false;
++	}
++	return true;
++}
++
++void evaluate(const InputState &state, Dispatcher &dispatcher, uint64_t run)
++{
++	std::lock_guard<std::mutex> lock(g_mutex);
++	for (auto &[binding, hotkey] : g_hotkeys) {
++		const bool active = isActive(binding, state, hotkey.wasDown);
++		if (active == hotkey.wasDown)
++			continue;
++		hotkey.wasDown = active;
++		if (active ? hotkey.down : hotkey.up) {
++			auto event = std::make_unique<HotkeyEvent>(HotkeyEvent{binding, active, run});
++			if (dispatcher.NonBlockingCall(event.get()) == napi_ok)
++				event.release();
++		}
++	}
++}
++
++// Releases can be missed, for example while another virtual terminal is shown
++void dropReleasedKeys(Display *display, InputState &state)
++{
++	char pressed[32] = {};
++	XQueryKeymap(display, pressed);
++	for (int code = 0; code < kMouseBase; code++) {
++		if (!(pressed[code / 8] & (1 << (code % 8))))
++			state[code] = false;
++	}
++}
++
++void hookThread(Display *display, int opcode, int stopEvent, Dispatcher dispatcher, uint64_t run)
++{
++	InputState state;
++	pollfd fds[] = {{ConnectionNumber(display), POLLIN, 0}, {stopEvent, POLLIN, 0}};
++
++	while (true) {
++		while (XPending(display)) {
++			XEvent event;
++			XNextEvent(display, &event);
++			if (event.xcookie.type != GenericEvent || event.xcookie.extension != opcode || !XGetEventData(display, &event.xcookie))
++				continue;
++
++			const int type = event.xcookie.evtype;
++			const int detail = static_cast<XIRawEvent *>(event.xcookie.data)->detail;
++			XFreeEventData(display, &event.xcookie);
++
++			const bool isKey = type == XI_RawKeyPress || type == XI_RawKeyRelease;
++			const int input = isKey ? detail : mouse(detail);
++			if (detail < 0 || input >= kInputCount || (isKey && detail >= kMouseBase))
++				continue;
++			state[input] = type == XI_RawKeyPress || type == XI_RawButtonPress;
++			evaluate(state, dispatcher, run);
++		}
++
++		dropReleasedKeys(display, state);
++		evaluate(state, dispatcher, run);
++		if (XPending(display))
++			continue;
++
++		if (poll(fds, 2, -1) < 0 && errno != EINTR)
++			break;
++		if (fds[1].revents || (fds[0].revents & (POLLERR | POLLHUP)))
++			break;
++	}
++
++	XCloseDisplay(display);
++	dispatcher.Release();
++}
++
++bool stopHook()
++{
++	if (!g_worker.joinable())
++		return false;
++
++	const uint64_t one = 1;
++	if (write(g_stopEvent, &one, sizeof(one)) != sizeof(one))
++		return false;
++	g_worker.join();
++	close(g_stopEvent);
++	g_stopEvent = -1;
++
++	std::lock_guard<std::mutex> lock(g_mutex);
++	g_run++;
++	return true;
++}
++
++void clearHotkeys()
++{
++	std::lock_guard<std::mutex> lock(g_mutex);
++	g_hotkeys.clear();
++}
++
++bool parseBinding(const Napi::Object &info, Binding &binding, bool &down)
++{
++	auto it = keyMap().find(info.Get("key").ToString().Utf8Value());
++	if (it == keyMap().end())
++		return false;
++
++	const std::string type = info.Get("eventType").ToString().Utf8Value();
++	if (type != "registerKeydown" && type != "registerKeyup")
++		return false;
++	down = type == "registerKeydown";
++
++	const Napi::Object modifiers = info.Get("modifiers").ToObject();
++	const auto has = [&](const char *name) { return modifiers.Get(name).ToBoolean().Value(); };
++	binding = {it->second, has("shift"), has("ctrl"), has("alt"), has("meta")};
++	return true;
++}
++
++}
++
++Napi::Value StartHotkeyThreadJS(const Napi::CallbackInfo &info)
++{
++	Napi::Env env = info.Env();
++	if (g_worker.joinable())
++		return Napi::Boolean::New(env, false);
++
++	Display *display = XOpenDisplay(nullptr);
++	if (!display) {
++		std::cerr << "[node-libuiohook] No X11 display, global hotkeys are off" << std::endl;
++		return Napi::Boolean::New(env, false);
++	}
++
++	int opcode, firstEvent, firstError, major = 2, minor = 1;
++	if (!XQueryExtension(display, "XInputExtension", &opcode, &firstEvent, &firstError) || XIQueryVersion(display, &major, &minor) != Success) {
++		std::cerr << "[node-libuiohook] XInput 2 is missing, global hotkeys are off" << std::endl;
++		XCloseDisplay(display);
++		return Napi::Boolean::New(env, false);
++	}
++
++	unsigned char bits[XIMaskLen(XI_LASTEVENT)] = {};
++	for (int type : {XI_RawKeyPress, XI_RawKeyRelease, XI_RawButtonPress, XI_RawButtonRelease})
++		XISetMask(bits, type);
++	XIEventMask mask = {XIAllMasterDevices, sizeof(bits), bits};
++	XISelectEvents(display, DefaultRootWindow(display), &mask, 1);
++	XFlush(display);
++
++	static bool cleanupRegistered = false;
++	if (!cleanupRegistered) {
++		cleanupRegistered = true;
++		env.AddCleanupHook([] {
++			stopHook();
++			clearHotkeys();
++		});
++	}
++
++	Dispatcher dispatcher = Dispatcher::New(env, Napi::Function::New(env, [](const Napi::CallbackInfo &) {}), "node-libuiohook hotkeys", 0, 1);
++	dispatcher.Unref(env);
++
++	uint64_t run;
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		for (auto &hotkey : g_hotkeys)
++			hotkey.second.wasDown = false;
++		run = ++g_run;
++	}
++	g_stopEvent = eventfd(0, EFD_CLOEXEC);
++	g_worker = std::thread(hookThread, display, opcode, g_stopEvent, dispatcher, run);
++	return Napi::Boolean::New(env, true);
++}
++
++Napi::Value StopHotkeyThreadJS(const Napi::CallbackInfo &info)
++{
++	return Napi::Boolean::New(info.Env(), stopHook());
++}
++
++Napi::Value RegisterHotkeyJS(const Napi::CallbackInfo &info)
++{
++	const Napi::Object object = info[0].ToObject();
++	Binding binding;
++	bool down;
++	if (!parseBinding(object, binding, down))
++		return Napi::Boolean::New(info.Env(), false);
++
++	auto callback = std::make_shared<Napi::FunctionReference>(Napi::Persistent(object.Get("callback").As<Napi::Function>()));
++	std::lock_guard<std::mutex> lock(g_mutex);
++	Hotkey &hotkey = g_hotkeys[binding];
++	Callback &slot = down ? hotkey.down : hotkey.up;
++	if (slot)
++		return Napi::Boolean::New(info.Env(), false);
++	slot = std::move(callback);
++	return Napi::Boolean::New(info.Env(), true);
++}
++
++Napi::Value UnregisterHotkeyJS(const Napi::CallbackInfo &info)
++{
++	Binding binding;
++	bool down;
++	if (!parseBinding(info[0].ToObject(), binding, down))
++		return Napi::Boolean::New(info.Env(), false);
++
++	std::lock_guard<std::mutex> lock(g_mutex);
++	auto it = g_hotkeys.find(binding);
++	if (it == g_hotkeys.end())
++		return Napi::Boolean::New(info.Env(), false);
++
++	Callback &slot = down ? it->second.down : it->second.up;
++	const bool found = slot != nullptr;
++	slot.reset();
++	if (!it->second.down && !it->second.up)
++		g_hotkeys.erase(it);
++	return Napi::Boolean::New(info.Env(), found);
++}
++
++Napi::Value UnregisterHotkeysJS(const Napi::CallbackInfo &info)
++{
++	clearHotkeys();
++	return info.Env().Undefined();
++}

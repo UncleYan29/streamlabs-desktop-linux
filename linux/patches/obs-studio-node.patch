@@ -1,0 +1,1505 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6c0cc359..be563fdf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -189,6 +189,12 @@ if(BUILD_TESTING)
+   list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
+ endif()
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  # The distribution updates its own libcurl, so do not bundle a copy
++  find_package(CURL REQUIRED)
++  add_library(libcurl INTERFACE)
++  target_link_libraries(libcurl INTERFACE CURL::libcurl)
++else()
+ FetchContent_Declare(
+ 	libcurl
+ 	URL https://curl.se/download/curl-7.88.1.tar.gz
+@@ -220,6 +226,8 @@ endif()
+   add_subdirectory(${libcurl_SOURCE_DIR} ${libcurl_BINARY_DIR} EXCLUDE_FROM_ALL)
+ endif()
+ 
++endif()
++
+ if(TARGET libcurl)
+   osn_target_uses_static_msvc_runtime(libcurl)
+   osn_verify_msvc_runtime(libcurl "MultiThreaded")
+diff --git a/obs-studio-client/CMakeLists.txt b/obs-studio-client/CMakeLists.txt
+index 62e7705d..e4164d39 100644
+--- a/obs-studio-client/CMakeLists.txt
++++ b/obs-studio-client/CMakeLists.txt
+@@ -169,6 +169,10 @@ if (APPLE)
+     )
+ endif ()
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND osn-client_SOURCES "${PROJECT_SOURCE_DIR}/source/util-osx.hpp" "${PROJECT_SOURCE_DIR}/source/util-linux.cpp")
++endif()
++
+ add_nodejs_module(
+     obs_studio_client
+     ${osn-client_SOURCES}
+@@ -273,6 +277,12 @@ set_target_properties(
+     PREFIX "" SUFFIX ".node"
+ )
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    # A plain file instead of versioned symlinks, which app packaging handles badly
++    set_property(TARGET obs_studio_client PROPERTY VERSION)
++    set_property(TARGET obs_studio_client PROPERTY SOVERSION)
++endif()
++
+ target_compile_definitions(obs_studio_client PRIVATE BUILDING_NODE_EXTENSION)
+ 
+ if(WIN32)
+diff --git a/obs-studio-client/source/controller.cpp b/obs-studio-client/source/controller.cpp
+index 23e9ff76..9019776a 100644
+--- a/obs-studio-client/source/controller.cpp
++++ b/obs-studio-client/source/controller.cpp
+@@ -50,6 +50,14 @@ std::wstring utfWorkingDir = L"";
+ #include <tlhelp32.h>
+ #include <wchar.h>
+ #include <windows.h>
++#elif defined(__linux__)
++#include <filesystem>
++#include <iostream>
++#include <signal.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++extern char **environ;
+ #else
+ #include <signal.h>
+ #include <libproc.h>
+@@ -321,6 +329,45 @@ static void write_pid_file(std::string &pid_path, uint64_t pid)
+ 
+ #endif
+ 
++#ifdef __linux__
++static pid_t serverPid = 0;
++
++// Reaps the server once it has exited, so it does not stay behind as a zombie.
++static bool is_server_alive()
++{
++	if (serverPid <= 0)
++		return false;
++	if (waitpid(serverPid, nullptr, WNOHANG) == 0)
++		return true;
++	serverPid = 0;
++	return false;
++}
++
++// Kills servers left over from a crashed session. Matches our own binary, not
++// just the name, so another program called obs64 is never touched.
++static void kill_stale_servers()
++{
++	namespace fs = std::filesystem;
++	std::error_code ec;
++	const fs::path server = fs::canonical(serverBinaryPath, ec);
++	if (ec)
++		return;
++
++	for (const auto &entry : fs::directory_iterator("/proc", fs::directory_options::skip_permission_denied, ec)) {
++		const std::string name = entry.path().filename().string();
++		if (name.find_first_not_of("0123456789") != std::string::npos)
++			continue;
++		std::error_code link_ec;
++		if (fs::read_symlink(entry.path() / "exe", link_ec) != server || link_ec)
++			continue;
++
++		kill(static_cast<pid_t>(std::stol(name)), SIGKILL);
++		for (int i = 0; i < 50 && fs::exists(entry.path() / "exe", link_ec); i++)
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++	}
++}
++#endif
++
+ Controller::Controller() {}
+ 
+ Controller::~Controller() {}
+@@ -367,6 +414,37 @@ std::shared_ptr<ipc::client> Controller::host(const std::string &uri)
+ 		kill(procId, 0, exitcode);
+ 		return nullptr;
+ 	}
++#elif defined(__linux__)
++	kill_stale_servers();
++
++	const std::string request_fifo = "/tmp/" + uri + "-req";
++	unlink(request_fifo.c_str());
++
++	std::vector<const char *> argv = {"obs64", uri.c_str(), version.c_str(), serverBinaryPath.c_str(), nullptr};
++	const int ret = posix_spawn(&serverPid, serverBinaryPath.c_str(), NULL, NULL, const_cast<char *const *>(argv.data()), environ);
++	if (ret != 0) {
++		serverPid = 0;
++		std::cerr << "Could not spawn the server at " << serverBinaryPath << ": " << strerror(ret) << std::endl;
++		return nullptr;
++	}
++
++	// The server creates the FIFOs once it is ready for calls.
++	while (access(("/tmp/" + uri + "-rep").c_str(), F_OK) != 0 || access(request_fifo.c_str(), F_OK) != 0) {
++		if (!is_server_alive()) {
++			std::cerr << "The server exited before it was ready" << std::endl;
++			return nullptr;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	}
++
++	ipc::set_server_alive_check(is_server_alive);
++	std::shared_ptr<ipc::client> cl = connect(uri);
++	if (!cl) {
++		std::cerr << "Could not connect to ipc::server" << std::endl;
++		disconnect();
++		kill(serverPid, SIGKILL);
++		return nullptr;
++	}
+ #else
+ 	g_util_osx->setServerWorkingDirectoryPath(workingDirectory);
+ 	pid_t pids[2048];
+diff --git a/obs-studio-client/source/main.cpp b/obs-studio-client/source/main.cpp
+index 579b0090..0d31f6d8 100644
+--- a/obs-studio-client/source/main.cpp
++++ b/obs-studio-client/source/main.cpp
+@@ -103,7 +103,7 @@ int main(int, char **, char **) {}
+ 
+ Napi::Object main_node(Napi::Env env, Napi::Object exports)
+ {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	g_util_osx = new UtilInt();
+ 	g_util_osx->init();
+ #endif
+diff --git a/obs-studio-client/source/nodeobs_api.cpp b/obs-studio-client/source/nodeobs_api.cpp
+index a84441d7..dba3b139 100644
+--- a/obs-studio-client/source/nodeobs_api.cpp
++++ b/obs-studio-client/source/nodeobs_api.cpp
+@@ -98,7 +98,7 @@ Napi::Value api::OBS_API_destroyOBS_API(const Napi::CallbackInfo &info)
+ 
+ 	conn->call("API", "OBS_API_destroyOBS_API", {});
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	if (js_thread)
+ 		js_thread.Release();
+ #endif
+@@ -285,7 +285,7 @@ Napi::Value api::SetUsername(const Napi::CallbackInfo &info)
+ 
+ Napi::Value api::GetPermissionsStatus(const Napi::CallbackInfo &info)
+ {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	bool webcam, mic;
+ 	g_util_osx->getPermissionsStatus(webcam, mic);
+ 
+@@ -300,7 +300,7 @@ Napi::Value api::GetPermissionsStatus(const Napi::CallbackInfo &info)
+ 
+ Napi::Value api::RequestPermissions(const Napi::CallbackInfo &info)
+ {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	Napi::Function async_callback = info[0].As<Napi::Function>();
+ 	js_thread = Napi::ThreadSafeFunction::New(info.Env(), async_callback, "RequestPermissionsThread", 0, 1, [](Napi::Env) {});
+ 
+diff --git a/obs-studio-client/source/nodeobs_display.cpp b/obs-studio-client/source/nodeobs_display.cpp
+index e99f9756..c2d249a0 100644
+--- a/obs-studio-client/source/nodeobs_display.cpp
++++ b/obs-studio-client/source/nodeobs_display.cpp
+@@ -27,6 +27,8 @@
+ #pragma warning(pop)
+ //#include <node.h>
+ #include <sstream>
++#include <algorithm>
++#include <cstring>
+ #include <string>
+ #include "shared.hpp"
+ #include "utility.hpp"
+@@ -66,6 +68,16 @@ static void FixChromeD3DIssue(HWND chromeWindow)
+ }
+ #endif
+ 
++// Electron returns a pointer-sized handle on Windows and macOS, but a 4-byte
++// X11 window id on Linux.
++static uint64_t *ReadWindowHandle(const Napi::Value &value)
++{
++	const auto buffer = value.As<Napi::Buffer<uint8_t>>();
++	uintptr_t handle = 0;
++	memcpy(&handle, buffer.Data(), std::min(buffer.Length(), sizeof(handle)));
++	return reinterpret_cast<uint64_t *>(handle);
++}
++
+ Napi::Value display::OBS_content_setDayTheme(const Napi::CallbackInfo &info)
+ {
+ 	bool dayTheme = info[0].ToBoolean().Value();
+@@ -80,8 +92,7 @@ Napi::Value display::OBS_content_setDayTheme(const Napi::CallbackInfo &info)
+ 
+ Napi::Value display::OBS_content_createDisplay(const Napi::CallbackInfo &info)
+ {
+-	Napi::Buffer<void *> bufferData = info[0].As<Napi::Buffer<void *>>();
+-	uint64_t *windowHandle = static_cast<uint64_t *>(*reinterpret_cast<void **>(bufferData.Data()));
++	uint64_t *windowHandle = ReadWindowHandle(info[0]);
+ 
+ #ifdef WIN32
+ 	FixChromeD3DIssue((HWND)windowHandle);
+@@ -165,8 +176,7 @@ Napi::Value display::OBS_content_getDisplayPreviewSize(const Napi::CallbackInfo
+ 
+ Napi::Value display::OBS_content_createSourcePreviewDisplay(const Napi::CallbackInfo &info)
+ {
+-	Napi::Buffer<void *> bufferData = info[0].As<Napi::Buffer<void *>>();
+-	uint64_t *windowHandle = static_cast<uint64_t *>(*reinterpret_cast<void **>(bufferData.Data()));
++	uint64_t *windowHandle = ReadWindowHandle(info[0]);
+ 
+ #ifdef WIN32
+ 	FixChromeD3DIssue((HWND)windowHandle);
+diff --git a/obs-studio-client/source/nodeobs_service.cpp b/obs-studio-client/source/nodeobs_service.cpp
+index 5b10ce1a..1d871594 100644
+--- a/obs-studio-client/source/nodeobs_service.cpp
++++ b/obs-studio-client/source/nodeobs_service.cpp
+@@ -438,7 +438,7 @@ Napi::Value service::OBS_service_installVirtualCamPlugin(const Napi::CallbackInf
+ 	WaitForSingleObject(ShExecInfo.hProcess, INFINITE);
+ 	CloseHandle(ShExecInfo.hProcess);
+ 
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	errorCode = g_util_osx->installPlugin();
+ #endif
+ 	return Napi::Number::New(info.Env(), errorCode);
+@@ -477,7 +477,7 @@ Napi::Value service::OBS_service_uninstallVirtualCamPlugin(const Napi::CallbackI
+ 		WaitForSingleObject(ShExecInfo.hProcess, INFINITE);
+ 		CloseHandle(ShExecInfo.hProcess);
+ 	}
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	errorCode = g_util_osx->uninstallPlugin();
+ #endif
+ 	return Napi::Number::New(info.Env(), errorCode);
+@@ -536,7 +536,7 @@ Napi::Value service::OBS_service_isVirtualCamPluginInstalled(const Napi::Callbac
+ 	}
+ 
+ 	return Napi::Number::New(info.Env(), VcamInstalledStatus::NotInstalled);
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ 	bool isInstalled = g_util_osx->isPluginInstalled();
+ 	return Napi::Number::New(info.Env(), isInstalled ? VcamInstalledStatus::Installed : VcamInstalledStatus::NotInstalled);
+ #else
+diff --git a/obs-studio-client/source/shared.cpp b/obs-studio-client/source/shared.cpp
+index c6f83f9d..5086e421 100644
+--- a/obs-studio-client/source/shared.cpp
++++ b/obs-studio-client/source/shared.cpp
+@@ -21,7 +21,7 @@
+ #ifdef WIN32
+ std::queue<std::function<void(Napi::Object)>> *initializerFunctions = new std::queue<std::function<void(Napi::Object)>>;
+ #endif
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ std::queue<std::function<void(Napi::Object)>> *initializerFunctions = nullptr;
+ UtilInt *g_util_osx;
+ #endif
+@@ -63,6 +63,31 @@ void release_semaphore(HANDLE sem)
+ 		ReleaseSemaphore(sem, 1, NULL);
+ 	}
+ }
++#elif defined(__linux__)
++// These only synchronise threads of this process, so they need no shared name.
++sem_t *create_semaphore(const char *)
++{
++	sem_t *sem = new sem_t;
++	sem_init(sem, 0, 1);
++	return sem;
++}
++
++void remove_semaphore(sem_t *sem, const char *)
++{
++	sem_destroy(sem);
++	delete sem;
++}
++
++void wait_semaphore(sem_t *sem)
++{
++	while (sem_wait(sem) != 0 && errno == EINTR)
++		;
++}
++
++void release_semaphore(sem_t *sem)
++{
++	sem_post(sem);
++}
+ #else
+ sem_t *create_semaphore(const char *name)
+ {
+diff --git a/obs-studio-client/source/shared.hpp b/obs-studio-client/source/shared.hpp
+index cec7a478..915e0aa6 100644
+--- a/obs-studio-client/source/shared.hpp
++++ b/obs-studio-client/source/shared.hpp
+@@ -40,7 +40,7 @@
+ extern std::queue<std::function<void(Napi::Object)>> *initializerFunctions;
+ extern std::wstring utfWorkingDir;
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ extern UtilInt *g_util_osx;
+ #endif
+ 
+diff --git a/obs-studio-client/source/util-linux.cpp b/obs-studio-client/source/util-linux.cpp
+new file mode 100644
+index 00000000..bd7938df
+--- /dev/null
++++ b/obs-studio-client/source/util-linux.cpp
+@@ -0,0 +1,59 @@
++// Linux implementation of the platform helpers declared in util-osx.hpp.
++// The class keeps its historical name so the shared call sites stay unchanged.
++
++#include "util-osx.hpp"
++
++#include <filesystem>
++#include <string>
++#include <sys/utsname.h>
++
++class UtilObjCInt {};
++
++UtilInt::UtilInt(void) : _impl(nullptr) {}
++UtilInt::~UtilInt(void) {}
++void UtilInt::init(void) {}
++
++// Desktop Linux has no per-application camera or microphone permission.
++void UtilInt::getPermissionsStatus(bool &webcam, bool &mic)
++{
++	webcam = true;
++	mic = true;
++}
++
++void UtilInt::requestPermissions(void *async_cb, perms_cb cb)
++{
++	cb(async_cb, true, true);
++}
++
++void UtilInt::setServerWorkingDirectoryPath(std::string) {}
++
++// The virtual camera uses the v4l2loopback kernel module, which the system
++// package manager installs.
++bool UtilInt::isPluginInstalled()
++{
++	std::error_code ec;
++	if (std::filesystem::exists("/sys/module/v4l2loopback", ec))
++		return true;
++
++	utsname name = {};
++	if (uname(&name) != 0)
++		return false;
++	const std::string modules = std::string("/lib/modules/") + name.release;
++	for (const char *directory : {"/updates/dkms", "/updates", "/extra", "/kernel/drivers/media/v4l2-loopback", "/kernel/v4l2loopback"}) {
++		for (const char *suffix : {".ko", ".ko.zst", ".ko.xz", ".ko.gz"}) {
++			if (std::filesystem::exists(modules + directory + "/v4l2loopback" + suffix, ec))
++				return true;
++		}
++	}
++	return false;
++}
++
++int UtilInt::installPlugin(void)
++{
++	return isPluginInstalled() ? 0 : 1;
++}
++
++int UtilInt::uninstallPlugin(void)
++{
++	return isPluginInstalled() ? 1 : 0;
++}
+diff --git a/obs-studio-client/source/utility.hpp b/obs-studio-client/source/utility.hpp
+index 2f60fc42..d2d86875 100644
+--- a/obs-studio-client/source/utility.hpp
++++ b/obs-studio-client/source/utility.hpp
+@@ -70,7 +70,9 @@
+ #endif
+ #define force_inline FORCE_INLINE
+ 
+-#ifdef __GNUC__
++#if defined(__linux__)
++// glibc headers use __deprecated__ themselves
++#elif defined(__GNUC__)
+ #define __deprecated__ __attribute_deprecated__
+ #else
+ #define __deprecated__ __declspec(deprecated)
+diff --git a/obs-studio-server/CMakeLists.txt b/obs-studio-server/CMakeLists.txt
+index 7070eb7c..b997a530 100644
+--- a/obs-studio-server/CMakeLists.txt
++++ b/obs-studio-server/CMakeLists.txt
+@@ -73,6 +73,8 @@ elseif(APPLE)
+     )
+ endif()
+ 
++# Linux builds have no crash reporter: nothing leaves the machine
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+ ExternalProject_Add(
+     crashpad_ep
+     DOWNLOAD_COMMAND ""
+@@ -164,6 +166,8 @@ if (APPLE)
+     add_dependencies(crashpad_util crashpad_mig_output)
+ endif ()
+ 
++endif() # NOT Linux
++
+ if (APPLE)
+     find_library(COREFOUNDATION CoreFoundation)
+     find_library(COCOA Cocoa)
+@@ -215,11 +219,20 @@ set(
+     CACHE STRING "Additional CMake prefixes required by the libobs package"
+ )
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    # Built from source by linux/build-engine.sh
++    set(OSN_LIBOBS_PREFIX "" CACHE PATH "Prefix the Streamlabs fork of OBS is installed in")
++    if(NOT EXISTS "${OSN_LIBOBS_PREFIX}/lib/cmake/libobs/libobsConfig.cmake")
++        message(FATAL_ERROR "Set OSN_LIBOBS_PREFIX to the OBS install prefix")
++    endif()
++    set(libobs_SOURCE_DIR "${OSN_LIBOBS_PREFIX}")
++else()
+ download_project(
+     PROJ libobs
+     URL ${OSN_LIBOBS_URL}
+     UPDATE_DISCONNECTED 1
+ )
++endif()
+ 
+ list(APPEND CMAKE_PREFIX_PATH "${libobs_SOURCE_DIR}" "${libobs_SOURCE_DIR}/cmake")
+ if(OSN_LIBOBS_DEPENDENCY_PREFIX_PATH)
+@@ -231,6 +244,9 @@ if (WIN32)
+ 	include("${libobs_SOURCE_DIR}/cmake/LibObsConfig.cmake")
+ elseif(APPLE)
+ 	include("${libobs_SOURCE_DIR}/Frameworks/libobs.Framework/Resources/cmake/LibobsConfig.cmake")
++else()
++	find_package(libobs REQUIRED CONFIG PATHS "${libobs_SOURCE_DIR}/lib/cmake/libobs" NO_DEFAULT_PATH)
++	find_package(X11 REQUIRED COMPONENTS Xrandr Xfixes Xext)
+ endif()
+ 
+ if (WIN32)
+@@ -248,6 +264,20 @@ if (WIN32)
+ 		"${stackwalker_SOURCE_DIR}/Main/StackWalker"
+ 		"${nlohmannjson_SOURCE_DIR}/single_include"
+ 	)
++elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++	set(PROJECT_LIBRARIES
++		lib-streamlabs-ipc
++		OBS::libobs
++		X11::X11
++		X11::Xrandr
++		X11::Xfixes
++	)
++	set(PROJECT_INCLUDE_PATHS
++		"${CMAKE_SOURCE_DIR}/source"
++		"${PROJECT_SOURCE_DIR}/source"
++		"${lib-streamlabs-ipc_SOURCE_DIR}/include"
++		"${nlohmannjson_SOURCE_DIR}/single_include"
++	)
+ else ()
+ 	set(PROJECT_LIBRARIES
+ 		lib-streamlabs-ipc
+@@ -460,6 +490,16 @@ if (APPLE)
+         osn-server_SOURCES
+         ${osn-server-osx_SOURCES}
+     )
++elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    LIST(
++        APPEND
++        osn-server_SOURCES
++        "${PROJECT_SOURCE_DIR}/source/osn-multitrack-video-system-info-linux.cpp"
++        "${PROJECT_SOURCE_DIR}/source/util-osx.hpp"
++        "${PROJECT_SOURCE_DIR}/source/util-linux.cpp"
++        "${PROJECT_SOURCE_DIR}/source/x11-preview-window.cpp"
++        "${PROJECT_SOURCE_DIR}/source/x11-preview-window.hpp"
++    )
+ elseif(WIN32)
+     LIST(
+         APPEND
+@@ -497,6 +537,8 @@ target_include_directories(obs-studio-server-lib PUBLIC ${PROJECT_INCLUDE_PATHS}
+ 
+ if(WIN32)
+     target_link_libraries(obs-studio-server-lib PUBLIC ${PROJECT_LIBRARIES} crashpad-bridge strmiids StackWalker)
++elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    target_link_libraries(obs-studio-server-lib PUBLIC ${PROJECT_LIBRARIES})
+ else()
+     target_link_libraries(obs-studio-server-lib PUBLIC ${PROJECT_LIBRARIES} crashpad ${COREFOUNDATION} ${COCOA} ${IOSURF} ${GLKIT} ${AVFOUNDATION} ${IOKit} ${SECURITY_LIBRARY} ${BSM_LIBRARY})
+ endif()
+@@ -560,6 +602,10 @@ if(WIN32)
+ 
+     target_link_options(${PROJECT_NAME} PUBLIC "$<$<CONFIG:DEBUG>:/DEBUG:FULL>")
+     target_link_options(${PROJECT_NAME} PUBLIC "$<$<CONFIG:RELWITHDEBINFO>:/DEBUG:FULL>")
++elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    # DT_RPATH, unlike DT_RUNPATH, also applies to the plugins obs64 loads
++    set_target_properties(${PROJECT_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
++    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--disable-new-dtags)
+ else()
+     set_target_properties(
+         ${PROJECT_NAME}
+@@ -592,6 +638,17 @@ set(PROGRAM_PERMISSIONS_DEFAULT
+     GROUP_READ GROUP_EXECUTE
+     WORLD_READ WORLD_EXECUTE)
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    install(TARGETS obs-studio-server RUNTIME DESTINATION "./bin" COMPONENT Runtime)
++    install(DIRECTORY ${PROJECT_DATA} DESTINATION "./" OPTIONAL USE_SOURCE_PERMISSIONS)
++    # The helpers libobs starts are looked up next to obs64
++    install(DIRECTORY "${libobs_SOURCE_DIR}/bin/" DESTINATION "./bin" USE_SOURCE_PERMISSIONS)
++    install(DIRECTORY "${libobs_SOURCE_DIR}/lib/" DESTINATION "./lib"
++        USE_SOURCE_PERMISSIONS FILES_MATCHING PATTERN "libobs*.so*"
++        PATTERN "cmake" EXCLUDE PATTERN "pkgconfig" EXCLUDE PATTERN "obs-plugins" EXCLUDE)
++    install(DIRECTORY "${libobs_SOURCE_DIR}/lib/obs-plugins/" DESTINATION "./obs-plugins" USE_SOURCE_PERMISSIONS)
++    install(DIRECTORY "${libobs_SOURCE_DIR}/share/obs/" DESTINATION "./data" USE_SOURCE_PERMISSIONS)
++else()
+ if (WIN32)
+ 	install(TARGETS obs-studio-server RUNTIME DESTINATION "./" PERMISSIONS ${PROGRAM_PERMISSIONS_DEFAULT} COMPONENT Runtime)
+ 	install(TARGETS crashpad-bridge RUNTIME DESTINATION "./" PERMISSIONS ${PROGRAM_PERMISSIONS_DEFAULT} COMPONENT Runtime)
+@@ -662,6 +719,8 @@ install(
+ #)
+ endif()
+ 
++endif() # NOT Linux
++
+ if(BUILD_TESTING)
+     include(Catch)
+ 
+diff --git a/obs-studio-server/source/main.cpp b/obs-studio-server/source/main.cpp
+index c239df5e..8aa2d261 100644
+--- a/obs-studio-server/source/main.cpp
++++ b/obs-studio-server/source/main.cpp
+@@ -86,6 +86,12 @@
+ 		return OSN_VERSION;                      \
+ 	}()
+ 
++#ifdef __linux__
++#include <csignal>
++#include <cstdio>
++#include <unistd.h>
++#endif
++
+ #ifdef __APPLE__
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -212,9 +218,17 @@ int main(int argc, char *argv[])
+ 	g_util_osx = new UtilInt();
+ 	g_util_osx->init();
+ #endif
++#ifdef __linux__
++	// A client that exits while we write its reply must not kill obs64.
++	signal(SIGPIPE, SIG_IGN);
++	const pid_t parentPid = getppid();
++
++	g_util_osx = new UtilInt();
++	g_util_osx->init();
++#endif
+ 	std::string socketPath = "";
+ 	std::string receivedVersion = "";
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ 	socketPath = "/tmp/";
+ 	if (argc != 4) {
+ #else
+@@ -329,6 +343,20 @@ int main(int argc, char *argv[])
+ 	// receives a stop or terminate event
+ 	g_util_osx->runApplication();
+ #endif
++#ifdef __linux__
++	while (!doShutdown) {
++		if (getppid() != parentPid) {
++			std::cerr << "Streamlabs Desktop is gone, shutting down" << std::endl;
++			// The IPC threads can block on a FIFO nobody reads any more.
++			std::thread([] {
++				std::this_thread::sleep_for(std::chrono::seconds(15));
++				_exit(ipc::ProcessInfo::ExitCode::OTHER_ERROR);
++			}).detach();
++			break;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(50));
++	}
++#endif
+ #ifdef WIN32
+ 	bool waitBeforeClosing = false;
+ 	while (!doShutdown) {
+@@ -358,6 +386,12 @@ int main(int argc, char *argv[])
+ 
+ 	// Then, shutdown OBS
+ 	OBS_API::destroyOBS_API();
++#ifdef __linux__
++	// Skips static destructors, which can hang or crash, like TerminateProcess below.
++	std::cout.flush();
++	fflush(nullptr);
++	_exit(0);
++#endif
+ #ifdef WIN32
+ 	// Skips exit-time work (DLL detach, static destructors) that can hang.
+ 	TerminateProcess(GetCurrentProcess(), 0);
+diff --git a/obs-studio-server/source/memory-manager.cpp b/obs-studio-server/source/memory-manager.cpp
+index 77cc55a9..34802cbe 100644
+--- a/obs-studio-server/source/memory-manager.cpp
++++ b/obs-studio-server/source/memory-manager.cpp
+@@ -27,7 +27,7 @@
+ 
+ #ifdef WIN32
+ #include <windows.h>
+-#elif defined(__APPLE__)
++#elif defined(__APPLE__) || defined(__linux__)
+ #include <shared.hpp>
+ #endif
+ 
+@@ -43,7 +43,7 @@ uint64_t cacheBudget()
+ 	status.dwLength = sizeof(status);
+ 	if (GlobalMemoryStatusEx(&status))
+ 		return std::min<uint64_t>(CACHE_LIMIT, status.ullTotalPhys / 2);
+-#elif defined(__APPLE__)
++#elif defined(__APPLE__) || defined(__linux__)
+ 	if (g_util_osx)
+ 		return std::min<uint64_t>(CACHE_LIMIT, g_util_osx->getTotalPhysicalMemory() / 2);
+ #endif
+diff --git a/obs-studio-server/source/nodeobs_api.cpp b/obs-studio-server/source/nodeobs_api.cpp
+index 6c5b30cf..053c597f 100644
+--- a/obs-studio-server/source/nodeobs_api.cpp
++++ b/obs-studio-server/source/nodeobs_api.cpp
+@@ -95,12 +95,18 @@
+ #include <util/windows/win-version.h>
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <fcntl.h>
+ #endif
+ 
++#ifdef __linux__
++#include <obs-nix-platform.h>
++#include <sys/syscall.h>
++#include "x11-preview-window.hpp"
++#endif
++
+ #include "osn-error.hpp"
+ #include "shared.hpp"
+ 
+@@ -525,6 +531,8 @@ static void node_obs_log(int log_level, const char *msg, va_list args, void *par
+ 
+ #ifdef WIN32
+ 	std::string thread_id = std::to_string(GetCurrentThreadId());
++#elif defined(__linux__)
++	std::string thread_id = std::to_string(syscall(SYS_gettid));
+ #else
+ 	// Not sure it is the best way for macOS.
+ 	uint64_t tid;
+@@ -869,10 +877,16 @@ void OBS_API::SetCrashHandlerPipe(const std::wstring &new_pipe)
+ 
+ void writeCrashHandler(std::vector<char> buffer)
+ {
+-	int file_descriptor = open(crash_handler_pipe.c_str(), O_WRONLY | O_DSYNC);
++#ifdef __linux__
++	// Without O_NONBLOCK this would wait forever if the app died and left its pipe behind
++	const int flags = O_WRONLY | O_NONBLOCK;
++#else
++	const int flags = O_WRONLY | O_DSYNC;
++#endif
++	int file_descriptor = open(crash_handler_pipe.c_str(), flags);
+ 	if (file_descriptor < 0) {
+ 		blog(LOG_DEBUG, "failed to open pipe %s ", crash_handler_pipe.c_str());
+-		file_descriptor = open("/tmp/slobs-crash-handler", O_WRONLY | O_DSYNC);
++		file_descriptor = open("/tmp/slobs-crash-handler", flags);
+ 		if (file_descriptor < 0) {
+ 			blog(LOG_DEBUG, "failed to open pipe /tmp/slobs-crash-handler ");
+ 			return;
+@@ -926,7 +940,8 @@ void addModulePaths()
+ 	obs_add_module_path(std::string(g_moduleDirectory + "/PlugIns/%module%.plugin/Contents/MacOS/").c_str(),
+ 			    std::string(g_moduleDirectory + "/PlugIns/%module%.plugin/Contents/Resources/").c_str());
+ #else
+-
++	obs_add_module_path(std::string(g_moduleDirectory + "/obs-plugins").c_str(), std::string(g_moduleDirectory + "/data/obs-plugins/%module%").c_str());
++	obs_add_module_path(std::string(slobs_plugin + "/obs-plugins/64bit").c_str(), std::string(slobs_plugin + "/data/obs-plugins/%module%").c_str());
+ #endif
+ }
+ 
+@@ -1050,6 +1065,15 @@ void OBS_API::OBS_API_initAPI(void *data, const int64_t id, const std::vector<ip
+ 	slobs_plugin.append("/slobs-plugins");
+ 	obs_add_data_path((slobs_plugin + "/data/").c_str());
+ 
++#ifdef __linux__
++	if (auto *display = osn::x11::InitDisplay()) {
++		obs_set_nix_platform(OBS_NIX_PLATFORM_X11_EGL);
++		obs_set_nix_platform_display(display);
++	} else {
++		blog(LOG_ERROR, "Could not connect to an X11 display, video will not start");
++	}
++#endif
++
+ 	std::vector<char> userData = std::vector<char>(1024);
+ 	os_get_config_path(userData.data(), userData.capacity() - 1, "slobs-client/plugin_config");
+ 	if (!obs_startup(locale.c_str(), userData.data(), NULL)) {
+@@ -1448,7 +1472,7 @@ bool DisableAudioDucking(bool disable)
+ void OBS_API::setAudioDeviceMonitoring(void)
+ {
+ /* load audio monitoring */
+-#if defined(_WIN32) || defined(__APPLE__)
++#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+ 	const char *device_name = config_get_string(ConfigManager::getInstance().getBasic(), "Audio", "MonitoringDeviceName");
+ 	const char *device_id = config_get_string(ConfigManager::getInstance().getBasic(), "Audio", "MonitoringDeviceId");
+ 
+@@ -1644,7 +1668,7 @@ void acknowledgeTerminate()
+ 		Pipes[i].oOverlap.hEvent = NULL;
+ 	}
+ }
+-#else __APPLE__
++#else
+ void acknowledgeTerminate(void)
+ {
+ 	std::vector<char> buffer;
+diff --git a/obs-studio-server/source/nodeobs_common.cpp b/obs-studio-server/source/nodeobs_common.cpp
+index a8c1133d..71661c0e 100644
+--- a/obs-studio-server/source/nodeobs_common.cpp
++++ b/obs-studio-server/source/nodeobs_common.cpp
+@@ -531,7 +531,7 @@ void OBS_content::OBS_content_resizeDisplay(void *data, const int64_t id, const
+ 	display->m_gsInitData.cx = args[1].value_union.ui32;
+ 	display->m_gsInitData.cy = args[2].value_union.ui32;
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(__linux__)
+ 	display->SetSize(display->m_gsInitData.cx, display->m_gsInitData.cy);
+ #else
+ 	// Resize Display
+@@ -845,7 +845,7 @@ void OBS_content::OBS_content_createIOSurface(void *data, const int64_t id, cons
+ 
+ 	rval.push_back(ipc::value((uint64_t)ErrorCode::Ok));
+ 	rval.push_back(ipc::value((uint32_t)surfaceID));
+-#elif WIN32
++#else
+ 	rval.push_back(ipc::value((uint64_t)ErrorCode::Ok));
+ #endif
+ 	AUTO_DEBUG;
+diff --git a/obs-studio-server/source/nodeobs_display.cpp b/obs-studio-server/source/nodeobs_display.cpp
+index 925e5572..d866e98b 100644
+--- a/obs-studio-server/source/nodeobs_display.cpp
++++ b/obs-studio-server/source/nodeobs_display.cpp
+@@ -508,6 +508,10 @@ OBS::Display::Display(uint64_t windowHandle, enum obs_video_rendering_mode mode,
+ 	UINT dpi = GetDpiForWindow(m_ourWindow);
+ 	blog(LOG_INFO, "[DISPLAY_SCALE] OBS::Display::Display() dpiAwareness: %d; dpi: %u; display: %p", (int)dpiAwareness, dpi, this);
+ 
++#elif defined(__linux__)
++	m_window = std::make_unique<osn::x11::PreviewWindow>(windowHandle, renderAtBottom);
++	m_gsInitData.window.id = m_window->Id();
++	m_gsInitData.window.display = osn::x11::GetDisplay();
+ #endif
+ 	{
+ 		std::lock_guard lock(m_displayMtx);
+@@ -635,6 +639,10 @@ void OBS::Display::SetPosition(uint32_t x, uint32_t y)
+ 	HWND insertAfter = (m_renderAtBottom) ? HWND_BOTTOM : NULL;
+ 	SetWindowPos(m_ourWindow, insertAfter, m_position.first, m_position.second, m_gsInitData.cx, m_gsInitData.cy,
+ 		     SWP_NOCOPYBITS | SWP_NOSIZE | SWP_NOACTIVATE);
++#elif defined(__linux__)
++	m_position.first = x;
++	m_position.second = y;
++	m_window->SetGeometry(x, y, m_gsInitData.cx, m_gsInitData.cy);
+ #endif
+ }
+ 
+@@ -660,7 +668,7 @@ bool isNewerThanWindows7()
+ 
+ void OBS::Display::setSizeCall(int step)
+ {
+-	BOOL ret = true;
++	bool ret = true;
+ 
+ #if defined(_WIN32)
+ 	int use_x, use_y;
+@@ -704,8 +712,6 @@ void OBS::Display::setSizeCall(int step)
+ 		if (ret)
+ 			RedrawWindow(m_ourWindow, NULL, NULL, RDW_ERASE | RDW_INVALIDATE);
+ 	}
+-#elif defined(__APPLE__)
+-#elif defined(__linux__) || defined(__FreeBSD__)
+ #endif
+ 
+ 	if (step >= 0 && ret) {
+@@ -738,6 +744,12 @@ void OBS::Display::SetSize(uint32_t width, uint32_t height)
+ 
+ 	// Store new size.
+ 	UpdatePreviewArea();
++#elif defined(__linux__)
++	m_gsInitData.cx = width;
++	m_gsInitData.cy = height;
++	m_window->SetGeometry(m_position.first, m_position.second, width, height);
++	obs_display_resize(m_display, width, height);
++	UpdatePreviewArea();
+ #endif
+ }
+ 
+diff --git a/obs-studio-server/source/nodeobs_display.h b/obs-studio-server/source/nodeobs_display.h
+index 40fb50e5..c7b52615 100644
+--- a/obs-studio-server/source/nodeobs_display.h
++++ b/obs-studio-server/source/nodeobs_display.h
+@@ -39,8 +39,8 @@ EXTERN_C IMAGE_DOS_HEADER __ImageBase;
+ 
+ #elif defined(__APPLE__)
+ 
+-#elif defined(__linux__) || defined(__FreeBSD__)
+-
++#elif defined(__linux__)
++#include "x11-preview-window.hpp"
+ #endif
+ 
+ extern ipc::server *g_srv;
+@@ -183,7 +183,8 @@ private:
+ 	static void DisplayWndClass();
+ 	static LRESULT CALLBACK DisplayWndProc(_In_ HWND hwnd, _In_ UINT uMsg, _In_ WPARAM wParam, _In_ LPARAM lParam);
+ #elif defined(__APPLE__)
+-#elif defined(__linux__) || defined(__FreeBSD__)
++#elif defined(__linux__)
++	std::unique_ptr<osn::x11::PreviewWindow> m_window;
+ #endif
+ };
+ } // namespace OBS
+diff --git a/obs-studio-server/source/nodeobs_service.cpp b/obs-studio-server/source/nodeobs_service.cpp
+index 7d7ad579..b6aae78c 100644
+--- a/obs-studio-server/source/nodeobs_service.cpp
++++ b/obs-studio-server/source/nodeobs_service.cpp
+@@ -34,7 +34,7 @@
+ 
+ #include "osn-multitrack-video.hpp"
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #endif
+@@ -394,6 +394,8 @@ static inline const char *GetRenderModule(config_t *config)
+ 
+ #ifdef _WIN32
+ 	DL_OPENGL = "libobs-opengl.dll";
++#elif defined(__linux__)
++	DL_OPENGL = "libobs-opengl.so";
+ #else
+ 	DL_OPENGL = "libobs-opengl.dylib";
+ #endif
+@@ -600,6 +602,8 @@ obs_video_info OBS_service::prepareOBSVideoInfo(bool reload, bool defaultConf)
+ 	obs_video_info ovi = {0};
+ #ifdef _WIN32
+ 	ovi.graphics_module = "libobs-d3d11.dll";
++#elif defined(__linux__)
++	ovi.graphics_module = "libobs-opengl.so";
+ #else
+ 	ovi.graphics_module = "libobs-opengl.dylib";
+ #endif
+diff --git a/obs-studio-server/source/nodeobs_settings.cpp b/obs-studio-server/source/nodeobs_settings.cpp
+index cfd7989a..414d1993 100644
+--- a/obs-studio-server/source/nodeobs_settings.cpp
++++ b/obs-studio-server/source/nodeobs_settings.cpp
+@@ -35,7 +35,7 @@
+ #include <functiondiscoverykeys_devpkey.h>
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #endif
+@@ -4223,6 +4223,8 @@ void OBS_settings::OBS_settings_getInputAudioDevices(void *data, const int64_t i
+ #elif __APPLE__
+ 	const char *source_id = "coreaudio_input_capture";
+ 	getDevices(source_id, "device_id", rval);
++#elif defined(__linux__)
++	getDevices("pulse_input_capture", "device_id", rval);
+ #endif
+ 
+ 	AUTO_DEBUG;
+@@ -4239,6 +4241,8 @@ void OBS_settings::OBS_settings_getOutputAudioDevices(void *data, const int64_t
+ #elif __APPLE__
+ 	const char *source_id = "coreaudio_output_capture";
+ 	getDevices(source_id, "device_id", rval);
++#elif defined(__linux__)
++	getDevices("pulse_output_capture", "device_id", rval);
+ #endif
+ 
+ 	AUTO_DEBUG;
+@@ -4252,6 +4256,8 @@ void OBS_settings::OBS_settings_getVideoDevices(void *data, const int64_t id, co
+ 	enumVideoDevices(rval);
+ #elif __APPLE__
+ 	getDevicesUsingDummySource("macos_avcapture", "device", rval);
++#elif defined(__linux__)
++	getDevices("v4l2_input", "device_id", rval);
+ #endif
+ 
+ 	AUTO_DEBUG;
+diff --git a/obs-studio-server/source/osn-calldata.cpp b/obs-studio-server/source/osn-calldata.cpp
+index 454114ef..7848f03c 100644
+--- a/obs-studio-server/source/osn-calldata.cpp
++++ b/obs-studio-server/source/osn-calldata.cpp
+@@ -16,4 +16,4 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Calldata.hpp"
++#include "osn-calldata.hpp"
+diff --git a/obs-studio-server/source/osn-display.cpp b/obs-studio-server/source/osn-display.cpp
+index 4ba519bc..935270c0 100644
+--- a/obs-studio-server/source/osn-display.cpp
++++ b/obs-studio-server/source/osn-display.cpp
+@@ -16,4 +16,4 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Display.hpp"
++#include "osn-display.hpp"
+diff --git a/obs-studio-server/source/osn-encoders.hpp b/obs-studio-server/source/osn-encoders.hpp
+index 8370f9e3..85ed9fe7 100644
+--- a/obs-studio-server/source/osn-encoders.hpp
++++ b/obs-studio-server/source/osn-encoders.hpp
+@@ -29,7 +29,7 @@
+ //obs-x264 plugin
+ #ifdef WIN32
+ #define SIMPLE_ENCODER_X264 "x264"
+-#elif __APPLE__
++#elif defined(__APPLE__) || defined(__linux__)
+ #define SIMPLE_ENCODER_X264 "obs_x264"
+ #endif
+ #define ADVANCED_ENCODER_X264 "obs_x264"
+diff --git a/obs-studio-server/source/osn-filter.cpp b/obs-studio-server/source/osn-filter.cpp
+index 31de5dee..f4c587be 100644
+--- a/obs-studio-server/source/osn-filter.cpp
++++ b/obs-studio-server/source/osn-filter.cpp
+@@ -16,7 +16,7 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Filter.hpp"
++#include "osn-filter.hpp"
+ #include <ipc-server.hpp>
+ #include <memory>
+ #include <obs.h>
+diff --git a/obs-studio-server/source/osn-input.cpp b/obs-studio-server/source/osn-input.cpp
+index a24697c8..cde41aed 100644
+--- a/obs-studio-server/source/osn-input.cpp
++++ b/obs-studio-server/source/osn-input.cpp
+@@ -16,7 +16,7 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Input.hpp"
++#include "osn-input.hpp"
+ #include <iostream>
+ #include <ipc-server.hpp>
+ #include <memory>
+diff --git a/obs-studio-server/source/osn-multitrack-video-system-info-linux.cpp b/obs-studio-server/source/osn-multitrack-video-system-info-linux.cpp
+new file mode 100644
+index 00000000..f91c344f
+--- /dev/null
++++ b/obs-studio-server/source/osn-multitrack-video-system-info-linux.cpp
+@@ -0,0 +1,96 @@
++#include "osn-multitrack-video-system-info.hpp"
++#include "shared.hpp"
++#include "util/platform.h"
++
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <sys/utsname.h>
++
++namespace osn {
++
++static std::string readLine(const std::filesystem::path &path)
++{
++	std::ifstream file(path);
++	std::string line;
++	std::getline(file, line);
++	return line;
++}
++
++static std::string osReleaseField(const std::string &key)
++{
++	std::ifstream file("/etc/os-release");
++	std::string line;
++	while (std::getline(file, line)) {
++		if (line.compare(0, key.size() + 1, key + "=") != 0)
++			continue;
++		std::string value = line.substr(key.size() + 1);
++		if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
++			value = value.substr(1, value.size() - 2);
++		return value;
++	}
++	return {};
++}
++
++static std::vector<Gpu> listGpus()
++{
++	std::vector<Gpu> gpus;
++	std::error_code ec;
++	for (const auto &entry : std::filesystem::directory_iterator("/sys/bus/pci/devices", ec)) {
++		// PCI class 0x03xxxx is a display controller.
++		if (readLine(entry.path() / "class").compare(0, 4, "0x03") != 0)
++			continue;
++
++		Gpu gpu;
++		gpu.vendor_id = static_cast<uint32_t>(strtoul(readLine(entry.path() / "vendor").c_str(), nullptr, 16));
++		gpu.device_id = static_cast<uint32_t>(strtoul(readLine(entry.path() / "device").c_str(), nullptr, 16));
++		switch (gpu.vendor_id) {
++		case 0x10de:
++			gpu.model = "NVIDIA GPU";
++			break;
++		case 0x1002:
++			gpu.model = "AMD GPU";
++			break;
++		case 0x8086:
++			gpu.model = "Intel GPU";
++			break;
++		default:
++			gpu.model = "Unknown GPU";
++		}
++
++		// NVIDIA reports the model name here; amdgpu reports its memory in sysfs.
++		std::ifstream info("/proc/driver/nvidia/gpus/" + entry.path().filename().string() + "/information");
++		std::string line;
++		while (std::getline(info, line)) {
++			if (line.compare(0, 6, "Model:") == 0)
++				gpu.model = line.substr(line.find_first_not_of(" \t", 6));
++		}
++		gpu.dedicated_video_memory = strtoull(readLine(entry.path() / "mem_info_vram_total").c_str(), nullptr, 10);
++		gpu.shared_system_memory = os_get_sys_total_size() / 2;
++		gpus.push_back(std::move(gpu));
++	}
++	return gpus;
++}
++
++void system_info(Capabilities &capabilities)
++{
++	capabilities.cpu.name = g_util_osx->getCpuName();
++	capabilities.cpu.physical_cores = os_get_physical_cores();
++	capabilities.cpu.logical_cores = os_get_logical_cores();
++
++	capabilities.memory.total = os_get_sys_total_size();
++	capabilities.memory.free = os_get_sys_free_size();
++
++	capabilities.gpu = listGpus();
++
++	utsname name = {};
++	uname(&name);
++	capabilities.system.name = osReleaseField("NAME");
++	capabilities.system.version = osReleaseField("VERSION_ID");
++	capabilities.system.release = name.release;
++	capabilities.system.bits = 64;
++	capabilities.system.arm = std::string(name.machine) == "aarch64";
++	capabilities.system.armEmulation = false;
++}
++
++} // namespace osn
+diff --git a/obs-studio-server/source/osn-output.cpp b/obs-studio-server/source/osn-output.cpp
+index c0748af8..1e89dade 100644
+--- a/obs-studio-server/source/osn-output.cpp
++++ b/obs-studio-server/source/osn-output.cpp
+@@ -16,7 +16,7 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Output.hpp"
++#include "osn-output.hpp"
+ 
+ #include "nodeobs_api.h"
+ 
+diff --git a/obs-studio-server/source/osn-properties.cpp b/obs-studio-server/source/osn-properties.cpp
+index a99005eb..29ad894e 100644
+--- a/obs-studio-server/source/osn-properties.cpp
++++ b/obs-studio-server/source/osn-properties.cpp
+@@ -16,7 +16,7 @@
+ 
+ ******************************************************************************/
+ 
+-#include "osn-Properties.hpp"
++#include "osn-properties.hpp"
+ #include "osn-error.hpp"
+ #include "obs.h"
+ #include "osn-source.hpp"
+diff --git a/obs-studio-server/source/osn-video.cpp b/obs-studio-server/source/osn-video.cpp
+index 7b683f68..867d15ae 100644
+--- a/obs-studio-server/source/osn-video.cpp
++++ b/obs-studio-server/source/osn-video.cpp
+@@ -399,6 +399,8 @@ void osn::Video::SetVideoContext(void *data, const int64_t id, const std::vector
+ 
+ #ifdef _WIN32
+ 	video.graphics_module = "libobs-d3d11.dll";
++#elif defined(__linux__)
++	video.graphics_module = "libobs-opengl.so";
+ #else
+ 	video.graphics_module = "libobs-opengl.dylib";
+ #endif
+diff --git a/obs-studio-server/source/shared.cpp b/obs-studio-server/source/shared.cpp
+index 6dbf7e68..49bbaf11 100644
+--- a/obs-studio-server/source/shared.cpp
++++ b/obs-studio-server/source/shared.cpp
+@@ -18,6 +18,6 @@
+ 
+ #include "shared.hpp"
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ UtilInt *g_util_osx;
+ #endif
+\ No newline at end of file
+diff --git a/obs-studio-server/source/shared.hpp b/obs-studio-server/source/shared.hpp
+index 3bf14d40..e968c98e 100644
+--- a/obs-studio-server/source/shared.hpp
++++ b/obs-studio-server/source/shared.hpp
+@@ -33,7 +33,7 @@
+ #endif
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
+ extern UtilInt *g_util_osx;
+ #endif
+ 
+diff --git a/obs-studio-server/source/util-crashmanager.cpp b/obs-studio-server/source/util-crashmanager.cpp
+index b12776a0..0ef32255 100644
+--- a/obs-studio-server/source/util-crashmanager.cpp
++++ b/obs-studio-server/source/util-crashmanager.cpp
+@@ -57,6 +57,9 @@
+ #include "TCHAR.h"
+ #include "pdh.h"
+ #include "psapi.h"
++#elif defined(__linux__)
++#include <signal.h>
++#include <unistd.h>
+ #elif defined(__APPLE__)
+ #include <libproc.h>
+ #include <signal.h>
+@@ -312,6 +315,9 @@ nlohmann::json RequestProcessList()
+ 						    std::to_string(unprocessed_processes_count)});
+ 
+ 	return result;
++#elif defined(__linux__)
++	// Crash reports stay on this machine and never list other processes.
++	return nlohmann::json::object();
+ #else
+ 	nlohmann::json result = nlohmann::json::object();
+ 
+@@ -1522,6 +1528,8 @@ util::MetricsProvider *const util::CrashManager::GetMetricsProvider()
+ {
+ #ifdef WIN32
+ 	return &metricsClient;
++#else
++	return nullptr;
+ #endif
+ }
+ 
+diff --git a/obs-studio-server/source/util-crashmanager.h b/obs-studio-server/source/util-crashmanager.h
+index b421c266..8a215649 100644
+--- a/obs-studio-server/source/util-crashmanager.h
++++ b/obs-studio-server/source/util-crashmanager.h
+@@ -31,8 +31,10 @@
+ #include "nlohmann/json.hpp"
+ 
+ #ifndef _DEBUG
++#ifndef __linux__ // no crash reporter on Linux
+ #define ENABLE_CRASHREPORT
+ #endif
++#endif
+ 
+ extern std::string workingDirectory;
+ 
+diff --git a/obs-studio-server/source/util-linux.cpp b/obs-studio-server/source/util-linux.cpp
+new file mode 100644
+index 00000000..0af5d807
+--- /dev/null
++++ b/obs-studio-server/source/util-linux.cpp
+@@ -0,0 +1,152 @@
++// Linux implementation of the platform helpers declared in util-osx.hpp.
++// The class keeps its historical name so the shared call sites stay unchanged.
++
++#include "util-osx.hpp"
++
++#include <X11/Xlib.h>
++#include <X11/extensions/Xrandr.h>
++#include <util/platform.h>
++
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <sys/sysinfo.h>
++#include <unistd.h>
++
++class UtilObjCInt {};
++
++namespace {
++std::string homeDirectory()
++{
++	const char *home = getenv("HOME");
++	return home && *home ? home : "/tmp";
++}
++
++// Reads a directory from ~/.config/user-dirs.dirs, e.g. XDG_VIDEOS_DIR="$HOME/Videos".
++std::string xdgUserDirectory(const std::string &key)
++{
++	const std::string home = homeDirectory();
++	const char *config = getenv("XDG_CONFIG_HOME");
++	std::ifstream file((config && *config ? std::string(config) : home + "/.config") + "/user-dirs.dirs");
++
++	std::string line;
++	const std::string prefix = key + "=\"";
++	while (std::getline(file, line)) {
++		if (line.compare(0, prefix.size(), prefix) != 0)
++			continue;
++		const size_t end = line.rfind('"');
++		if (end < prefix.size())
++			break;
++		std::string value = line.substr(prefix.size(), end - prefix.size());
++		if (value.compare(0, 5, "$HOME") == 0)
++			value = home + value.substr(5);
++		return value;
++	}
++	return {};
++}
++
++std::string procField(const char *path, const std::string &key)
++{
++	std::ifstream file(path);
++	std::string line;
++	while (std::getline(file, line)) {
++		if (line.compare(0, key.size(), key) != 0)
++			continue;
++		const size_t start = line.find_first_not_of(" \t", line.find(':') + 1);
++		return start == std::string::npos ? std::string() : line.substr(start);
++	}
++	return {};
++}
++}
++
++UtilInt::UtilInt(void) : _impl(nullptr) {}
++UtilInt::~UtilInt(void) {}
++void UtilInt::init(void) {}
++
++std::string UtilInt::getDefaultVideoSavePath(void)
++{
++	const std::string videos = xdgUserDirectory("XDG_VIDEOS_DIR");
++	std::error_code ec;
++	if (!videos.empty() && std::filesystem::is_directory(videos, ec))
++		return videos;
++	return homeDirectory();
++}
++
++// CEF runs its own message loop thread on Linux, so there is no application
++// object to run and nothing to wait for.
++void UtilInt::runApplication(void) {}
++void UtilInt::stopApplication(void) {}
++bool UtilInt::isRunning(void)
++{
++	return true;
++}
++void UtilInt::nextState(void) {}
++bool UtilInt::hasInitApi(void)
++{
++	return true;
++}
++bool UtilInt::hasInitCef(void)
++{
++	return true;
++}
++
++unsigned long long UtilInt::getTotalPhysicalMemory(void)
++{
++	struct sysinfo info = {};
++	return sysinfo(&info) == 0 ? (unsigned long long)info.totalram * info.mem_unit : 0;
++}
++
++unsigned long long UtilInt::getAvailableMemory(void)
++{
++	const std::string available = procField("/proc/meminfo", "MemAvailable");
++	return available.empty() ? 0 : strtoull(available.c_str(), nullptr, 10) * 1024ULL;
++}
++
++std::vector<std::pair<uint32_t, uint32_t>> UtilInt::getAvailableScreenResolutions(void)
++{
++	std::vector<std::pair<uint32_t, uint32_t>> resolutions;
++	Display *display = XOpenDisplay(nullptr);
++	if (!display)
++		return resolutions;
++
++	int count = 0;
++	XRRMonitorInfo *monitors = XRRGetMonitors(display, DefaultRootWindow(display), True, &count);
++	for (int i = 0; i < count; i++)
++		resolutions.emplace_back(monitors[i].width, monitors[i].height);
++	if (monitors)
++		XRRFreeMonitors(monitors);
++
++	if (resolutions.empty())
++		resolutions.emplace_back(DisplayWidth(display, DefaultScreen(display)), DisplayHeight(display, DefaultScreen(display)));
++	XCloseDisplay(display);
++	return resolutions;
++}
++
++std::string UtilInt::getUserDataPath(void)
++{
++	const char *config = getenv("XDG_CONFIG_HOME");
++	return config && *config ? config : homeDirectory() + "/.config";
++}
++
++std::string UtilInt::getWorkingDirectory(void)
++{
++	std::error_code ec;
++	return std::filesystem::current_path(ec).string();
++}
++
++std::string UtilInt::getComputerName(void)
++{
++	char name[256] = {};
++	return gethostname(name, sizeof(name) - 1) == 0 ? name : "";
++}
++
++int UtilInt::getPhysicalCores(void)
++{
++	return os_get_physical_cores();
++}
++
++std::string UtilInt::getCpuName(void)
++{
++	return procField("/proc/cpuinfo", "model name");
++}
+diff --git a/obs-studio-server/source/util-osx.hpp b/obs-studio-server/source/util-osx.hpp
+index 5cdde68c..50907f32 100644
+--- a/obs-studio-server/source/util-osx.hpp
++++ b/obs-studio-server/source/util-osx.hpp
+@@ -19,7 +19,9 @@
+ #ifndef __UTIL_CLASS_H__
+ #define __UTIL_CLASS_H__
+ 
++#include <cstdint>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ class UtilObjCInt;
+diff --git a/obs-studio-server/source/x11-preview-window.cpp b/obs-studio-server/source/x11-preview-window.cpp
+new file mode 100644
+index 00000000..364b32bd
+--- /dev/null
++++ b/obs-studio-server/source/x11-preview-window.cpp
+@@ -0,0 +1,81 @@
++#include "x11-preview-window.hpp"
++
++#include <X11/Xlib.h>
++#include <X11/extensions/Xfixes.h>
++#include <X11/extensions/shape.h>
++#include <util/base.h>
++
++#include <stdexcept>
++
++namespace {
++Display *g_display = nullptr;
++
++int LogXError(Display *display, XErrorEvent *event)
++{
++	char text[256] = {};
++	XGetErrorText(display, event->error_code, text, sizeof(text));
++	blog(LOG_WARNING, "X11 error: %s (request %d.%d, resource 0x%lx)", text, event->request_code, event->minor_code, event->resourceid);
++	return 0;
++}
++}
++
++Display *osn::x11::InitDisplay()
++{
++	if (!g_display) {
++		XInitThreads();
++		XSetErrorHandler(LogXError);
++		g_display = XOpenDisplay(nullptr);
++	}
++	return g_display;
++}
++
++Display *osn::x11::GetDisplay()
++{
++	return g_display;
++}
++
++osn::x11::PreviewWindow::PreviewWindow(uint64_t parent, bool renderAtBottom) : m_renderAtBottom(renderAtBottom)
++{
++	if (!g_display)
++		throw std::runtime_error("no X11 display for the preview window");
++
++	// Electron windows can have a 32-bit visual. Ours is opaque, so it needs its
++	// own colormap and border pixel instead of the inherited ones.
++	const int screen = DefaultScreen(g_display);
++	Visual *visual = DefaultVisual(g_display, screen);
++	m_colormap = XCreateColormap(g_display, RootWindow(g_display, screen), visual, AllocNone);
++
++	XSetWindowAttributes attributes = {};
++	attributes.background_pixel = BlackPixel(g_display, screen);
++	attributes.border_pixel = 0;
++	attributes.colormap = m_colormap;
++	m_window = XCreateWindow(g_display, static_cast<Window>(parent), 0, 0, 1, 1, 0, DefaultDepth(g_display, screen), InputOutput, visual,
++				 CWBackPixel | CWBorderPixel | CWColormap, &attributes);
++
++	XserverRegion none = XFixesCreateRegion(g_display, nullptr, 0);
++	XFixesSetWindowShapeRegion(g_display, m_window, ShapeInput, 0, 0, none);
++	XFixesDestroyRegion(g_display, none);
++	XSync(g_display, False);
++}
++
++osn::x11::PreviewWindow::~PreviewWindow()
++{
++	XDestroyWindow(g_display, m_window);
++	XFreeColormap(g_display, m_colormap);
++	XSync(g_display, False);
++}
++
++void osn::x11::PreviewWindow::SetGeometry(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
++{
++	if (width == 0 || height == 0) {
++		XUnmapWindow(g_display, m_window);
++	} else {
++		XMoveResizeWindow(g_display, m_window, static_cast<int>(x), static_cast<int>(y), width, height);
++		// Chromium can create its own child window later, which would cover ours.
++		if (m_renderAtBottom)
++			XMapWindow(g_display, m_window);
++		else
++			XMapRaised(g_display, m_window);
++	}
++	XFlush(g_display);
++}
+diff --git a/obs-studio-server/source/x11-preview-window.hpp b/obs-studio-server/source/x11-preview-window.hpp
+new file mode 100644
+index 00000000..bd1bcda4
+--- /dev/null
++++ b/obs-studio-server/source/x11-preview-window.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <cstdint>
++
++struct _XDisplay;
++
++namespace osn::x11 {
++
++// Opens the X11 connection shared by libobs and the previews, and installs an
++// error handler that logs instead of exiting: Electron can destroy a parent
++// window while a request for our child is in flight. Returns nullptr without X11.
++_XDisplay *InitDisplay();
++_XDisplay *GetDisplay();
++
++// Child of an Electron window that libobs renders a preview into. It takes no
++// input, so the page below keeps receiving mouse events, as on Windows.
++class PreviewWindow {
++public:
++	PreviewWindow(uint64_t parent, bool renderAtBottom);
++	~PreviewWindow();
++	PreviewWindow(const PreviewWindow &) = delete;
++	PreviewWindow &operator=(const PreviewWindow &) = delete;
++
++	uint32_t Id() const { return static_cast<uint32_t>(m_window); }
++	void SetGeometry(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
++
++private:
++	unsigned long m_window = 0;
++	unsigned long m_colormap = 0;
++	bool m_renderAtBottom;
++};
++
++} // namespace osn::x11
+diff --git a/source/obs-property.cpp b/source/obs-property.cpp
+index 4afa9890..565f6dd5 100644
+--- a/source/obs-property.cpp
++++ b/source/obs-property.cpp
+@@ -17,6 +17,7 @@
+ ******************************************************************************/
+ 
+ #include "obs-property.hpp"
++#include <cstring>
+ 
+ std::shared_ptr<obs::Property> obs::Property::deserialize(std::vector<char> const &buf)
+ {
