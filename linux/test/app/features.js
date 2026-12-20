@@ -46,7 +46,9 @@ module.exports = async ({ worker, main, until }) => {
     scene.createAndAddSource('T Browser', 'browser_source',
       { url: 'data:text/html,<body style="background:lime">browser</body>', width: 320, height: 240 }, display);
     scene.createAndAddSource('T Tone', 'ffmpeg_source',
-      { is_local_file: true, local_file: ${JSON.stringify(path.join(WORK, 'tone.wav'))}, looping: true }, display);
+      { is_local_file: true, local_file: ${JSON.stringify(
+        path.join(WORK, 'tone.wav'),
+      )}, looping: true }, display);
   })()`);
   await until(
     'source sizes',
@@ -58,18 +60,33 @@ module.exports = async ({ worker, main, until }) => {
   console.log(
     'sources:',
     await worker.run(
-      `${service('SourcesService')}.views.sources.map(s => s.name + ' ' + s.type + ' ' + s.width + 'x' + s.height).join('\\n  ')`,
+      `${service(
+        'SourcesService',
+      )}.views.sources.map(s => s.name + ' ' + s.type + ' ' + s.width + 'x' + s.height).join('\\n  ')`,
     ),
   );
 
   const server = spawn(
     FFMPEG,
-    ['-y', '-loglevel', 'error', '-listen', '1', '-i', 'rtmp://127.0.0.1:19350/live/test', '-c', 'copy', STREAM],
+    [
+      '-y',
+      '-loglevel',
+      'error',
+      '-listen',
+      '1',
+      '-i',
+      'rtmp://127.0.0.1:19350/live/test',
+      '-c',
+      'copy',
+      STREAM,
+    ],
     { stdio: ['ignore', 'inherit', 'inherit'] },
   );
   const serverExit = new Promise(resolve => server.on('exit', resolve));
   try {
-    console.log('encoder:', await worker.run(`(() => {
+    console.log(
+      'encoder:',
+      await worker.run(`(() => {
       const settings = ${service('SettingsService')};
       settings.setSettingValue('General', 'KeepRecordingWhenStreamStops', true);
       settings.setSettingValue('Output', 'FilePath', ${JSON.stringify(RECORDINGS)});
@@ -80,18 +97,22 @@ module.exports = async ({ worker, main, until }) => {
       const output = settings.state.Output.formData;
       return ['Mode', 'StreamEncoder', 'RecEncoder', 'RecFormat', 'FilePath'].map(name =>
         name + '=' + (output.flatMap(c => c.parameters).find(p => p.name === name) || {}).value).join(' ');
-    })()`));
+    })()`),
+    );
     const status = () =>
-      worker.run(`JSON.stringify(${service('StreamingService')}.state.status.horizontal)`).then(JSON.parse);
+      worker
+        .run(`JSON.stringify(${service('StreamingService')}.state.status.horizontal)`)
+        .then(JSON.parse);
 
     await worker.run(`${service('StreamingService')}.toggleRecording()`);
     await until('recording', async () => (await status()).recording === 'recording', 20);
     await worker.run(`${service('StreamingService')}.toggleStreaming(undefined, true)`);
     await until('live stream', async () => (await status()).streaming === 'live', 30);
     await until('stream data', async () => fs.statSync(STREAM).size > 1500000, 40);
-    console.log('performance:', await worker.run(
-      `JSON.stringify(${service('PerformanceService')}.state)`,
-    ));
+    console.log(
+      'performance:',
+      await worker.run(`JSON.stringify(${service('PerformanceService')}.state)`),
+    );
     await worker.run(`${service('StreamingService')}.toggleStreaming()`);
     await until('end of stream', async () => (await status()).streaming === 'offline', 30);
     const { recording } = await status();

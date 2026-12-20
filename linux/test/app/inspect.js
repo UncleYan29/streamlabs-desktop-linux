@@ -80,7 +80,10 @@ class Window {
 async function connect(name) {
   const target = await until(`${name} window`, async () => {
     const targets = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json();
-    return targets.find(t => t.url.includes(`windowId=${name}`));
+    return targets.find(
+      t =>
+        t.type === 'page' && !t.url.startsWith('devtools:') && t.url.includes(`windowId=${name}`),
+    );
   });
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -98,7 +101,9 @@ async function run() {
   const windows = { worker, main, until, sleep, connect };
   try {
     await until('finished start', () =>
-      main.run(`!!document.querySelector('[data-name="title-bar"]') && !document.querySelector('.main-loading')`),
+      main.run(
+        `!!document.querySelector('[data-name="title-bar"]') && !document.querySelector('.main-loading')`,
+      ),
     );
     await sleep(3000);
     await main.screenshot('main.png');

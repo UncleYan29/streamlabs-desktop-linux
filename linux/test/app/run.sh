@@ -13,11 +13,13 @@ PORT="${PORT:-9333}"
 export SLOBS_CACHE_DIR="$PROFILE"
 unset ELECTRON_RUN_AS_NODE
 
+# Libraries the .deb declares as dependencies and this machine may not have yet
+if [ -d "$WORK/runtime-libs" ]; then export LD_LIBRARY_PATH="$WORK/runtime-libs"; fi
 if [ -n "${APP:-}" ]; then
-  command=("$APP")
+  # A packaged app reports usage to Streamlabs. Tests must not, so its windows get no internet.
+  export SLOBS_PRODUCTION_DEBUG=1 # gives the checks access to the services, as in development
+  command=("$APP" --host-resolver-rules='MAP * ~NOTFOUND, EXCLUDE 127.0.0.1')
 else
-  # Libraries the .deb declares as dependencies and this machine may not have yet
-  export LD_LIBRARY_PATH="$WORK/runtime-libs"
   command=("$WORK/tools/electron/app/electron" "$(dirname "$LINUX_DIR")" --no-sandbox)
 fi
 "${command[@]}" --remote-debugging-port="$PORT" > "$OUT/app.log" 2>&1 &

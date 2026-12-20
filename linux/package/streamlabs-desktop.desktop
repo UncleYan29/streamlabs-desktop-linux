@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Streamlabs Desktop
+GenericName=Streaming and Recording
+Comment=Stream and record your screen, games and camera
+Comment[ro]=Transmite live și înregistrează ecranul, jocurile și camera
+Exec=/opt/streamlabs-desktop/streamlabs-desktop %U
+Icon=streamlabs-desktop
+Terminal=false
+Categories=AudioVideo;Recorder;Network;
+Keywords=stream;record;obs;live;twitch;youtube;
+MimeType=x-scheme-handler/slobs;
+StartupNotify=true
+StartupWMClass=streamlabs-desktop
