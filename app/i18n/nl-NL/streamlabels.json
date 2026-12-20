@@ -1,0 +1,19 @@
+{
+  "Label Type": "Labeltype",
+  "Label Template": "Labelsjabloon",
+  "Item Template": "Itemsjabloon",
+  "Item Separator": "Scheidingsteken item",
+  "Item Limit": "Itemlimiet",
+  "Duration (seconds)": "Duur (seconden)",
+  "Show Clock": "Klok weergeven",
+  "Always, show 0:00 when inactive": "Altijd 0:00 weergeven wanneer actief",
+  "Hide when inactive": "Verborgen wanneer niet actief",
+  "Show Count": "Aantal weergeven",
+  "Always, show 0 when inactive": "Altijd 0 weergeven wanneer actief",
+  "Show Latest": "Laatste weergeven",
+  "Always, show last person when inactive": "Altijd laatste persoon weergeven wanneer inactief",
+  "Include Resubs": "Incl. opnieuw geabonneerden",
+  "Preview": "Voorbeeld",
+  "Tokens: %{tokenList}": "Tokens: %{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "Opmerking: Bijwerken van labeltekst kan 60 seconden duren"
+}

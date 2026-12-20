@@ -1,0 +1,19 @@
+{
+  "Label Type": "Typ štítku",
+  "Label Template": "Šablona štítku",
+  "Item Template": "Šablona položky",
+  "Item Separator": "Oddělovač položek",
+  "Item Limit": "Limit položky",
+  "Duration (seconds)": "Trvání (v sekundách)",
+  "Show Clock": "Zobrazit hodiny",
+  "Always, show 0:00 when inactive": "Vždy, v případě neaktivity zobrazit 0:00",
+  "Hide when inactive": "Skrýt v případě neaktivity",
+  "Show Count": "Zobrazit počet",
+  "Always, show 0 when inactive": "Vždy, v případě neaktivity zobrazit 0",
+  "Show Latest": "Zobrazit nejnovější",
+  "Always, show last person when inactive": "Vždy, v případě neaktivity zobrazit poslední osobu",
+  "Include Resubs": "Zahrnout prodloužení odběru",
+  "Preview": "Náhled",
+  "Tokens: %{tokenList}": "Tokeny: %{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "Poznámka: Aktualizace současného textu štítku může trvat až 60 sekund"
+}

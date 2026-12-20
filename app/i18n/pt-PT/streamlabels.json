@@ -1,0 +1,19 @@
+{
+  "Label Type": "Tipo de etiqueta",
+  "Label Template": "Modelo de etiqueta",
+  "Item Template": "Modelo de item",
+  "Item Separator": "Separador de item",
+  "Item Limit": "Limite de item",
+  "Duration (seconds)": "Duração (segundos)",
+  "Show Clock": "Mostrar relógio",
+  "Always, show 0:00 when inactive": "Mostrar sempre 0:00 quando inativo",
+  "Hide when inactive": "Ocultar quando inativo",
+  "Show Count": "Mostrar contador",
+  "Always, show 0 when inactive": "Mostrar sempre 0 quando inativo",
+  "Show Latest": "Mostrar mais recente",
+  "Always, show last person when inactive": "Mostrar sempre a última pessoa quando inativo",
+  "Include Resubs": "Incluir Resubs",
+  "Preview": "Visualizar",
+  "Tokens: %{tokenList}": "Tokens: %{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "Nota: a atualização do texto atual da etiqueta pode demorar até 60 segundos"
+}

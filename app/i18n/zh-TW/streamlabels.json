@@ -1,0 +1,19 @@
+{
+  "Label Type": "標籤類型",
+  "Label Template": "標籤範本",
+  "Item Template": "項目範本",
+  "Item Separator": "項目分隔器",
+  "Item Limit": "項目限制",
+  "Duration (seconds)": "持續時間 (秒)",
+  "Show Clock": "顯示時鐘",
+  "Always, show 0:00 when inactive": "始終顯示，非作用狀態時顯示 0:00",
+  "Hide when inactive": "非作用狀態時隱藏",
+  "Show Count": "顯示計數",
+  "Always, show 0 when inactive": "始終顯示，非作用狀態時顯示 0",
+  "Show Latest": "顯示最後的人員",
+  "Always, show last person when inactive": "始終顯示，非作用狀態時顯示最後的人員",
+  "Include Resubs": "包括重新訂閱",
+  "Preview": "預覽",
+  "Tokens: %{tokenList}": "標記：%{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "注意：實際的標籤文字可能要花 60 秒才會更新"
+}

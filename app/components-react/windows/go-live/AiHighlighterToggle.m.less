@@ -1,0 +1,127 @@
+@import '../../../styles/index';
+
+.highlighter-card {
+  margin-top: 12px;
+  margin-bottom: 24px;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  background-color: rgba(57, 67, 74, 1);
+  border-radius: 8px;
+}
+
+.toggle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+
+.toggle-label {
+  font-size: 16px;
+  line-height: 21px; // match the switch height so both share the same center line
+  color: var(--title);
+}
+
+// Strip the antd Form.Item margin/min-height and the inline line-box strut so the
+// switch box is exactly its own height and centers against the label.
+.toggle-switch {
+  margin: 0 !important;
+  flex-shrink: 0;
+
+  :global(.ant-form-item-control-input) {
+    min-height: 0;
+  }
+
+  :global(.ant-form-item-control-input-content) {
+    display: flex;
+    align-items: center;
+    line-height: 0;
+  }
+
+  :global(.ant-switch) {
+    vertical-align: top;
+  }
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.headline-wrapper {
+  min-width: 0;
+  cursor: pointer;
+}
+
+.headline {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--title);
+}
+
+.subheadline {
+  margin: 0;
+  font-size: 14px;
+  color: var(--paragraph);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.install-button {
+  height: 40px;
+  padding: 0 16px;
+  font-weight: 500;
+  color: #09161d;
+  background-color: white;
+  border: none;
+
+  &:hover,
+  &:focus {
+    color: #09161d;
+    background-color: fade(white, 85%);
+  }
+}
+
+.expand-button {
+  width: 40px;
+  height: 40px;
+  color: var(--icon);
+  background-color: var(--button);
+  border: none;
+}
+
+.graphic {
+  display: block;
+  width: 100%;
+}
+
+.recorder-warning {
+  width: 100%;
+  padding: 20px;
+  background-color: transparent;
+  border: 1px solid var(--warning-button-bg);
+  gap: 12px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dismissable {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  text-decoration: underline;
+}

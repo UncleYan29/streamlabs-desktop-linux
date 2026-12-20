@@ -1,0 +1,19 @@
+{
+  "Label Type": "Тип метки",
+  "Label Template": "Шаблон метки",
+  "Item Template": "Шаблон элемента",
+  "Item Separator": "Разделитель элемента",
+  "Item Limit": "Предельный размер элемента",
+  "Duration (seconds)": "Продолжительность (в секундах)",
+  "Show Clock": "Показать часы",
+  "Always, show 0:00 when inactive": "Всегда показывать 0:00 во время простоя",
+  "Hide when inactive": "Скрыть во время простоя",
+  "Show Count": "Показать счетчик",
+  "Always, show 0 when inactive": "Всегда показывать 0 во время простоя",
+  "Show Latest": "Показать последние",
+  "Always, show last person when inactive": "Всегда показывать последнего человека во время простоя",
+  "Include Resubs": "Включить переподписки",
+  "Preview": "Предварительный просмотр",
+  "Tokens: %{tokenList}": "Токены: %{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "Примечание. Фактический текст метки может обновляться до 60 секунд"
+}

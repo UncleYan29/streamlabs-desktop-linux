@@ -1,0 +1,19 @@
+{
+  "Label Type": "ラベルタイプ",
+  "Label Template": "ラベル テンプレート",
+  "Item Template": "アイテム テンプレート",
+  "Item Separator": "アイテム セパレータ",
+  "Item Limit": "アイテム限度",
+  "Duration (seconds)": "期間（秒）",
+  "Show Clock": "クロックを表示",
+  "Always, show 0:00 when inactive": "常に、非アクティブの時は「0:00」を表示",
+  "Hide when inactive": "非アクティブの時は非表示",
+  "Show Count": "カウントを表示",
+  "Always, show 0 when inactive": "常に、非アクティブの時は「0」を表示",
+  "Show Latest": "最新を表示",
+  "Always, show last person when inactive": "常に、非アクティブの時は最後の人を表示",
+  "Include Resubs": "リサブを含める",
+  "Preview": "プレビュー",
+  "Tokens: %{tokenList}": "トークン：%{tokenList}",
+  "Note: Actual label text may take up to 60 seconds to update": "注：実際のラベルテキストは、更新に最長 60 秒かかる場合があります"
+}

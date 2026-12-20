@@ -1,0 +1,126 @@
+import { Service, Inject } from 'services';
+import { RootNode } from './nodes/overlays/root';
+import { ScenesNode } from './nodes/overlays/scenes';
+import { SlotsNode } from './nodes/overlays/slots';
+import { ImageNode } from './nodes/overlays/image';
+import { TextNode } from './nodes/overlays/text';
+import { WebcamNode } from './nodes/overlays/webcam';
+import { VideoNode } from './nodes/overlays/video';
+import { TransitionNode } from './nodes/overlays/transition';
+import { GameCaptureNode } from './nodes/overlays/game-capture';
+import { parse } from './parse';
+import { StreamlabelNode } from './nodes/overlays/streamlabel';
+import { WidgetNode } from './nodes/overlays/widget';
+import { IconLibraryNode } from './nodes/overlays/icon-library';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { ScenesService } from 'services/scenes';
+import { SelectionService } from 'services/selection';
+import uuid from 'uuid/v4';
+import { SceneSourceNode } from './nodes/overlays/scene';
+import { AppService } from 'services/app';
+import { extractZipNoSymlinks } from 'util/extract-zip';
+import { downloadFile, IDownloadProgress } from 'util/requests';
+import { NodeMapNode } from './nodes/node-map';
+import { SmartBrowserNode } from './nodes/overlays/smartBrowserSource';
+import { createExclusiveWriteStream } from 'util/safe-file';
+
+const NODE_TYPES = {
+  RootNode,
+  ScenesNode,
+  SlotsNode,
+  ImageNode,
+  TextNode,
+  WebcamNode,
+  VideoNode,
+  StreamlabelNode,
+  WidgetNode,
+  TransitionNode,
+  SceneSourceNode,
+  GameCaptureNode,
+  IconLibraryNode,
+  NodeMapNode,
+  SmartBrowserNode,
+};
+
+export class OverlaysPersistenceService extends Service {
+  @Inject() private scenesService: ScenesService;
+  @Inject() private selectionService: SelectionService;
+  @Inject() private appService: AppService;
+
+  /**
+   * Downloads the requested overlay into a temporary directory
+   */
+  async downloadOverlay(url: string, progressCallback?: (progress: IDownloadProgress) => void) {
+    const overlayFilename = `${uuid()}.overlay`;
+    const overlayPath = path.join(os.tmpdir(), overlayFilename);
+
+    await downloadFile(url, overlayPath, progressCallback);
+
+    return overlayPath;
+  }
+
+  async loadOverlay(overlayFilePath: string) {
+    this.ensureOverlaysDirectory();
+    const assetsPath = fs.mkdtempSync(path.join(this.overlaysDirectory, 'overlay-'));
+
+    let root: ReturnType<typeof parse>;
+
+    // Once root.load starts, the scene collection references these assets, so only
+    // failures before that point remove the directory.
+    try {
+      await extractZipNoSymlinks(overlayFilePath, assetsPath);
+      const data = fs.readFileSync(path.join(assetsPath, 'config.json')).toString();
+      root = parse(data, NODE_TYPES);
+    } catch (e: unknown) {
+      fs.rmSync(assetsPath, { recursive: true, force: true });
+      throw e;
+    }
+
+    await root.load({ assetsPath });
+
+    this.scenesService.makeSceneActive(this.scenesService.views.scenes[0].id);
+    this.selectionService.views.globalSelection.reset();
+  }
+
+  async saveOverlay(overlayFilePath: string) {
+    const root = new RootNode();
+    const assetsPath = fs.mkdtempSync(path.join(os.tmpdir(), 'overlay-assets'));
+
+    try {
+      await root.save({ assetsPath });
+      const config = JSON.stringify(root, null, 2);
+      const configPath = path.join(assetsPath, 'config.json');
+      fs.writeFileSync(configPath, config);
+
+      const output = createExclusiveWriteStream(overlayFilePath);
+      // import of archiver takes to much time on startup, so import it dynamically
+      const archiver = (await import('archiver')).default;
+      const archive = archiver('zip', { zlib: { level: 9 } });
+
+      await new Promise<void>((resolve, reject) => {
+        output.on('close', () => resolve());
+        output.on('error', reject);
+        archive.on('error', reject);
+
+        archive.pipe(output);
+        archive.directory(assetsPath, false);
+        archive.finalize();
+      });
+    } finally {
+      // These staging copies are the full uncompressed size of the collection.
+      fs.rmSync(assetsPath, { recursive: true, force: true });
+    }
+  }
+
+  ensureOverlaysDirectory() {
+    if (!fs.existsSync(this.overlaysDirectory)) {
+      fs.mkdirSync(this.overlaysDirectory);
+    }
+  }
+
+  get overlaysDirectory() {
+    return path.join(this.appService.appDataDirectory, 'Overlays');
+  }
+}
