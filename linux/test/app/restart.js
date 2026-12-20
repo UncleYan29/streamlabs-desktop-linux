@@ -21,5 +21,36 @@ module.exports = async ({ worker, main, until }) => {
   );
   const shot = path.join(process.env.OUT, 'window.png');
   const script = path.join(__dirname, '../engine/window-shot.py');
-  console.log('real window:', execFileSync('python3', ['-I', script, String(handle), shot], { encoding: 'utf8' }).trim());
+  execFileSync('python3', ['-I', script, String(handle), shot]);
+
+  // The native preview has to be exactly where the page leaves room for it
+  async function checkPosition(state) {
+    let last = '';
+    await until(`aligned preview (${state})`, async () => {
+      const page = await main.run(`(() => {
+        const r = document.querySelector('.display').getBoundingClientRect();
+        return [r.left, r.top, r.width, r.height].map(v => v * devicePixelRatio);
+      })()`);
+      const xprop = execFileSync('xprop', ['-id', String(handle), '_GTK_FRAME_EXTENTS'], { encoding: 'utf8' });
+      const border = xprop.includes('=') ? xprop.split('=')[1].split(',').map(Number) : [0, 0, 0, 0];
+      const tree = execFileSync('xwininfo', ['-id', String(handle), '-children'], { encoding: 'utf8' });
+      const previews = [...tree.matchAll(/(\d+)x(\d+)\+(-?\d+)\+(-?\d+) /g)].map(m => {
+        const [width, height, x, y] = m.slice(1).map(Number);
+        return [x - border[0], y - border[2], width, height];
+      });
+      last = `page ${page.map(Math.round)}, native ${previews.join(' | ')}, border ${border}`;
+      return previews.some(p => p.every((v, i) => Math.abs(v - page[i]) <= 1));
+    }, 10).catch(e => {
+      throw new Error(`${e.message}: ${last}`);
+    });
+    console.log(`preview aligned (${state}): ${last}`);
+  }
+  const win = `require('@electron/remote').getCurrentWindow()`;
+  await checkPosition('normal');
+  await main.run(`${win}.maximize()`);
+  await until('maximized window', () => main.run(`${win}.isMaximized()`), 10);
+  await checkPosition('maximized');
+  await main.run(`${win}.unmaximize()`);
+  await until('restored window', () => main.run(`!${win}.isMaximized()`), 10);
+  await checkPosition('restored');
 };

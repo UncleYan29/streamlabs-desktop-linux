@@ -1367,17 +1367,23 @@ index 5cdde68c..50907f32 100644
  class UtilObjCInt;
 diff --git a/obs-studio-server/source/x11-preview-window.cpp b/obs-studio-server/source/x11-preview-window.cpp
 new file mode 100644
-index 00000000..364b32bd
+index 00000000..45c360b2
 --- /dev/null
 +++ b/obs-studio-server/source/x11-preview-window.cpp
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,172 @@
 +#include "x11-preview-window.hpp"
 +
++#include <X11/Xatom.h>
 +#include <X11/Xlib.h>
 +#include <X11/extensions/Xfixes.h>
 +#include <X11/extensions/shape.h>
 +#include <util/base.h>
 +
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++#include <cerrno>
 +#include <stdexcept>
 +
 +namespace {
@@ -1429,10 +1435,85 @@ index 00000000..364b32bd
 +	XFixesSetWindowShapeRegion(g_display, m_window, ShapeInput, 0, 0, none);
 +	XFixesDestroyRegion(g_display, none);
 +	XSync(g_display, False);
++
++	m_stopEvent = eventfd(0, EFD_CLOEXEC);
++	Display *watcher = XOpenDisplay(nullptr);
++	if (m_stopEvent < 0 || !watcher) {
++		blog(LOG_WARNING, "Cannot watch the window border, the preview can be misplaced");
++		if (watcher)
++			XCloseDisplay(watcher);
++		return;
++	}
++	// Selected before the first read, so no change gets lost in between
++	XSelectInput(watcher, static_cast<Window>(parent), PropertyChangeMask);
++	ReadBorder(watcher, static_cast<Window>(parent));
++	m_watcher = std::thread(&PreviewWindow::WatchBorder, this, watcher, static_cast<Window>(parent));
++}
++
++// Chromium draws the shadow and the resize handles of frameless windows inside its
++// X11 window. The app only knows positions within the content, which starts after them.
++void osn::x11::PreviewWindow::ReadBorder(Display *display, Window parent)
++{
++	Atom type = None;
++	int format = 0;
++	unsigned long count = 0, remaining = 0;
++	unsigned char *data = nullptr;
++	int left = 0, top = 0;
++
++	// There is no such property while the window is maximized
++	const Atom property = XInternAtom(display, "_GTK_FRAME_EXTENTS", False);
++	if (XGetWindowProperty(display, parent, property, 0, 4, False, XA_CARDINAL, &type, &format, &count, &remaining, &data) == Success && data) {
++		if (type == XA_CARDINAL && format == 32 && count == 4) {
++			const long *extents = reinterpret_cast<const long *>(data); // left, right, top, bottom
++			left = static_cast<int>(extents[0]);
++			top = static_cast<int>(extents[2]);
++		}
++		XFree(data);
++	}
++
++	std::lock_guard<std::mutex> lock(m_mutex);
++	if (left == m_borderLeft && top == m_borderTop)
++		return;
++	m_borderLeft = left;
++	m_borderTop = top;
++	ApplyGeometry();
++}
++
++void osn::x11::PreviewWindow::WatchBorder(Display *display, Window parent)
++{
++	const Atom property = XInternAtom(display, "_GTK_FRAME_EXTENTS", False);
++	pollfd fds[] = {{ConnectionNumber(display), POLLIN, 0}, {m_stopEvent, POLLIN, 0}};
++
++	while (true) {
++		bool changed = false;
++		while (XPending(display)) {
++			XEvent event;
++			XNextEvent(display, &event);
++			changed |= event.type == PropertyNotify && event.xproperty.atom == property;
++		}
++		if (changed) {
++			ReadBorder(display, parent);
++			continue; // reading can have queued more events
++		}
++		if (poll(fds, 2, -1) < 0 && errno != EINTR)
++			break;
++		if (fds[1].revents)
++			break;
++	}
++	XCloseDisplay(display);
 +}
 +
 +osn::x11::PreviewWindow::~PreviewWindow()
 +{
++	if (m_watcher.joinable()) {
++		const uint64_t stop = 1;
++		if (write(m_stopEvent, &stop, sizeof(stop)) < 0)
++			blog(LOG_ERROR, "Cannot stop watching the window border");
++		m_watcher.join();
++	}
++	if (m_stopEvent >= 0)
++		close(m_stopEvent);
++
 +	XDestroyWindow(g_display, m_window);
 +	XFreeColormap(g_display, m_colormap);
 +	XSync(g_display, False);
@@ -1440,10 +1521,20 @@ index 00000000..364b32bd
 +
 +void osn::x11::PreviewWindow::SetGeometry(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 +{
-+	if (width == 0 || height == 0) {
++	std::lock_guard<std::mutex> lock(m_mutex);
++	m_x = static_cast<int>(x);
++	m_y = static_cast<int>(y);
++	m_width = width;
++	m_height = height;
++	ApplyGeometry();
++}
++
++void osn::x11::PreviewWindow::ApplyGeometry()
++{
++	if (m_width == 0 || m_height == 0) {
 +		XUnmapWindow(g_display, m_window);
 +	} else {
-+		XMoveResizeWindow(g_display, m_window, static_cast<int>(x), static_cast<int>(y), width, height);
++		XMoveResizeWindow(g_display, m_window, m_x + m_borderLeft, m_y + m_borderTop, m_width, m_height);
 +		// Chromium can create its own child window later, which would cover ours.
 +		if (m_renderAtBottom)
 +			XMapWindow(g_display, m_window);
@@ -1454,13 +1545,15 @@ index 00000000..364b32bd
 +}
 diff --git a/obs-studio-server/source/x11-preview-window.hpp b/obs-studio-server/source/x11-preview-window.hpp
 new file mode 100644
-index 00000000..bd1bcda4
+index 00000000..eea1a5c8
 --- /dev/null
 +++ b/obs-studio-server/source/x11-preview-window.hpp
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,46 @@
 +#pragma once
 +
 +#include <cstdint>
++#include <mutex>
++#include <thread>
 +
 +struct _XDisplay;
 +
@@ -1474,6 +1567,7 @@ index 00000000..bd1bcda4
 +
 +// Child of an Electron window that libobs renders a preview into. It takes no
 +// input, so the page below keeps receiving mouse events, as on Windows.
++// Positions are relative to the page, which can start after an invisible border.
 +class PreviewWindow {
 +public:
 +	PreviewWindow(uint64_t parent, bool renderAtBottom);
@@ -1485,6 +1579,16 @@ index 00000000..bd1bcda4
 +	void SetGeometry(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 +
 +private:
++	void ReadBorder(_XDisplay *display, unsigned long parent);
++	void WatchBorder(_XDisplay *display, unsigned long parent);
++	void ApplyGeometry();
++
++	std::mutex m_mutex; // guards the geometry
++	int m_x = 0, m_y = 0;
++	uint32_t m_width = 0, m_height = 0;
++	int m_borderLeft = 0, m_borderTop = 0;
++	std::thread m_watcher;
++	int m_stopEvent = -1;
 +	unsigned long m_window = 0;
 +	unsigned long m_colormap = 0;
 +	bool m_renderAtBottom;
