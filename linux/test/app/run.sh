@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Starts the compiled app with an empty throwaway profile and reports what its windows show.
+# Usage: run.sh [script.js]   The script gets the windows, see inspect.js.
+# APP is the folder or packaged binary to start, PROFILE an existing profile to keep using.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LINUX_DIR="$(cd "$HERE/../.." && pwd)"
+WORK="${SLOBS_LINUX_WORK:-$LINUX_DIR/.work}"
+OUT="$WORK/app-test"
+mkdir -p "$OUT"
+PROFILE="${PROFILE:-$(mktemp -d "$OUT/profile.XXXXXX")}"
+PORT="${PORT:-9333}"
+export SLOBS_CACHE_DIR="$PROFILE"
+unset ELECTRON_RUN_AS_NODE
+
+if [ -n "${APP:-}" ]; then
+  command=("$APP")
+else
+  # Libraries the .deb declares as dependencies and this machine may not have yet
+  export LD_LIBRARY_PATH="$WORK/runtime-libs"
+  command=("$WORK/tools/electron/app/electron" "$(dirname "$LINUX_DIR")" --no-sandbox)
+fi
+"${command[@]}" --remote-debugging-port="$PORT" > "$OUT/app.log" 2>&1 &
+app=$!
+stop_app() {
+  kill "$app" 2>/dev/null || return 0
+  # It waits for its worker window, which may be what failed
+  for _ in $(seq 40); do
+    kill -0 "$app" 2>/dev/null || return 0
+    sleep 0.25
+  done
+  echo "The app did not exit within 10 s, killing it"
+  kill -9 "$app" 2>/dev/null || true
+}
+trap stop_app EXIT
+
+status=0
+env -u LD_LIBRARY_PATH OUT="$OUT" PORT="$PORT" APP_PID="$app" \
+  "$WORK/tools/node/bin/node" "$HERE/inspect.js" "$@" || status=$?
+echo "Profile: $PROFILE  Log: $OUT/app.log"
+exit "$status"
