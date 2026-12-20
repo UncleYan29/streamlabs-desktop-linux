@@ -242,7 +242,11 @@ function CollectionNode(p: {
         <i
           className={cx(
             'fab',
-            p.collection.operatingSystem === OS.Windows ? 'fa-windows' : 'fa-apple',
+            {
+              [OS.Windows]: 'fa-windows',
+              [OS.Mac]: 'fa-apple',
+              [OS.Linux]: 'fa-linux',
+            }[p.collection.operatingSystem],
           )}
         />
         {p.collection.name}

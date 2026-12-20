@@ -65,6 +65,7 @@ export default function SourceProperties() {
     byOS({
       [OS.Windows]: source.type === 'dshow_input' && source.getSettings().video_device_id,
       [OS.Mac]: source.type === 'macos_avcapture' && source.getSettings().device,
+      [OS.Linux]: false, // there is no G HUB for Linux
     });
   const isSupportedWebcam = isGHubWebcam(videoDevice);
 
@@ -86,7 +87,7 @@ export default function SourceProperties() {
 
   // show the G HUB button between "Deactivate" and "Configure Video" on Windows,
   // and just below the "Device" dropdown on Mac
-  const ghubAnchor = byOS({ [OS.Windows]: 'activate', [OS.Mac]: 'device' });
+  const ghubAnchor = byOS({ [OS.Windows]: 'activate', [OS.Mac]: 'device', [OS.Linux]: '' });
   if (isSupportedWebcam && ghubAnchor) {
     extraProps[ghubAnchor] = {
       renderAfter: (

@@ -1,5 +1,6 @@
 import electron from 'electron';
 import { execSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import { mutation, StatefulService, ViewHandler } from 'services/core/stateful-service';
 import {
   ScenesService,
@@ -499,6 +500,20 @@ export class ClipboardService extends StatefulService<IClipboardState> {
       },
       // We don't support this on mac for now
       [OS.Mac]: [],
+      [OS.Linux]: () => {
+        // Nemo, Nautilus and Caja all put "copy" or "cut" and a file URL per line here
+        try {
+          return clipboard
+            .readBuffer('x-special/gnome-copied-files')
+            .toString()
+            .split('\n')
+            .filter(line => line.startsWith('file://'))
+            .map(line => fileURLToPath(line.trim()));
+        } catch (e: unknown) {
+          console.error('Error fetching files from the clipboard', e);
+          return [];
+        }
+      },
     });
   }
 

@@ -471,6 +471,7 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
     // Platform-specific categories
     byOS({
       [OS.Mac]: () => {},
+      [OS.Linux]: () => {},
       [OS.Windows]: () => {
         categories.push(ESettingsCategory.GameOverlay);
       },
@@ -784,6 +785,7 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
             byOS({
               [OS.Windows]: isOutput ? 'wasapi_output_capture' : 'wasapi_input_capture',
               [OS.Mac]: isOutput ? 'coreaudio_output_capture' : 'coreaudio_input_capture',
+              [OS.Linux]: isOutput ? 'pulse_output_capture' : 'pulse_input_capture',
             }),
             { device_id: deviceForm.value },
             { channel },
@@ -945,8 +947,9 @@ export class SettingsService extends StatefulService<ISettingsServiceState> {
     if (mode === 'Advanced') {
       this.setSettingValue('Output', 'Encoder', 'obs_x264');
     } else {
-      if (getOS() === OS.Mac) {
-        this.setSettingValue('Output', 'StreamEncoder', 'obs_x264'); // obs_x264 is the default encoder for MacOS in simple mode
+      if (getOS() !== OS.Windows) {
+        // obs_x264 is the default encoder for MacOS and Linux in simple mode
+        this.setSettingValue('Output', 'StreamEncoder', 'obs_x264');
       } else {
         this.setSettingValue('Output', 'StreamEncoder', 'x264');
       }

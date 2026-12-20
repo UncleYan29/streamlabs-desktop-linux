@@ -145,7 +145,13 @@ export type TSourceType =
   | 'mediasoupconnector'
   | 'wasapi_process_output_capture'
   | 'smart_browser_source'
-  | 'spout_capture';
+  | 'spout_capture'
+  | 'xshm_input'
+  | 'xcomposite_input'
+  | 'v4l2_input'
+  | 'pulse_input_capture'
+  | 'pulse_output_capture'
+  | 'alsa_input_capture';
 
 // Register new properties managers here
 export type TPropertiesManager =

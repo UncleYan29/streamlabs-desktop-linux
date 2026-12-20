@@ -3859,6 +3859,7 @@ export class StreamingService
 
       const parsedName = byOS({
         [OS.Mac]: fileName,
+        [OS.Linux]: fileName,
         [OS.Windows]: fileName.replace(/\//, '\\'),
       });
 

@@ -1,20 +1,23 @@
 import path from 'path';
 import Utils from 'services/utils';
-import { getOS, OS } from 'util/operating-systems';
+import { byOS, OS } from 'util/operating-systems';
 import * as remote from '@electron/remote';
 
 export const FFMPEG_DIR = Utils.isDevMode()
   ? path.resolve('node_modules', 'obs-studio-node')
   : path.resolve(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'obs-studio-node');
 
-export const FFMPEG_EXE = path.join(
-  FFMPEG_DIR,
-  getOS() === OS.Mac ? path.join('Frameworks', 'ffmpeg') : 'ffmpeg.exe',
-);
-export const FFPROBE_EXE = path.join(
-  FFMPEG_DIR,
-  getOS() === OS.Mac ? path.join('Frameworks', 'ffprobe') : 'ffprobe.exe',
-);
+function getFfmpegToolPath(tool: 'ffmpeg' | 'ffprobe') {
+  return byOS({
+    [OS.Windows]: path.join(FFMPEG_DIR, `${tool}.exe`),
+    [OS.Mac]: path.join(FFMPEG_DIR, 'Frameworks', tool),
+    // From the ffmpeg package of the distribution
+    [OS.Linux]: path.join('/usr/bin', tool),
+  });
+}
+
+export const FFMPEG_EXE = getFfmpegToolPath('ffmpeg');
+export const FFPROBE_EXE = getFfmpegToolPath('ffprobe');
 
 export const SCRUB_WIDTH = 320;
 export const SCRUB_WIDTH_VERTICAL = 100;

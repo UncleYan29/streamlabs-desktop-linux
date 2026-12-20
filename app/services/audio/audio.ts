@@ -312,9 +312,13 @@ export class AudioService extends StatefulService<IAudioSourcesState> {
 
   private peakHistoryMap = new Map<string, Array<number>>();
 
+  private isMicrophone(sourceName: string) {
+    return ['wasapi_input', 'pulse_input'].some(type => sourceName.startsWith(type));
+  }
+
   private handleVolmeterCallback(objs: IObsVolmeterCallbackInfo[]) {
     const hasUnmutedAudioInput = objs.some(info => {
-      if (!info.sourceName.startsWith('wasapi_input')) {
+      if (!this.isMicrophone(info.sourceName)) {
         return false;
       }
 
@@ -334,7 +338,7 @@ export class AudioService extends StatefulService<IAudioSourcesState> {
 
       const volmeter: IVolmeter = info;
 
-      if (info.sourceName.startsWith('wasapi_input')) {
+      if (this.isMicrophone(info.sourceName)) {
         if (!this.peakHistoryMap.has(info.sourceName)) {
           this.peakHistoryMap.set(info.sourceName, []);
         }

@@ -56,7 +56,12 @@ export default function SourceGrid(p: { activeTab: string; searchTerm: string })
   /**
    * These widgets have been deprecated and are being hidden.
    */
-  const DEPRECATED_WIDGETS: WidgetType[] = [WidgetType.SubscriberGoal, WidgetType.GameWidget, WidgetType.SupporterGoal, WidgetType.StarsGoal];
+  const DEPRECATED_WIDGETS: WidgetType[] = [
+    WidgetType.SubscriberGoal,
+    WidgetType.GameWidget,
+    WidgetType.SupporterGoal,
+    WidgetType.StarsGoal,
+  ];
   /**
    * English and languages with logographic writing systems
    * generally have shorter strings so we prevent those cards from wrapping.
@@ -89,6 +94,7 @@ export default function SourceGrid(p: { activeTab: string; searchTerm: string })
           return byOS({
             [OS.Windows]: displayData.supportedOS.includes(OS.Windows),
             [OS.Mac]: displayData.supportedOS.includes(OS.Mac),
+            [OS.Linux]: displayData.supportedOS.includes(OS.Linux),
           });
         }
 
@@ -217,7 +223,10 @@ export default function SourceGrid(p: { activeTab: string; searchTerm: string })
 
     const result = SourcesService.getAvailableSourcesTypesList().filter(type => {
       // Freetype on windows is hidden
-      if (type.value === 'text_ft2_source' && byOS({ [OS.Windows]: true, [OS.Mac]: false })) {
+      if (
+        type.value === 'text_ft2_source' &&
+        byOS({ [OS.Windows]: true, [OS.Mac]: false, [OS.Linux]: false })
+      ) {
         return;
       }
 
@@ -249,7 +258,13 @@ export default function SourceGrid(p: { activeTab: string; searchTerm: string })
 
   const availableSources = useSearchMemo(availableSourcesBase);
 
-  const essentialSourcesOrder = ['game_capture', 'dshow_input', 'ffmpeg_source'];
+  const essentialSourcesOrder = [
+    'game_capture',
+    'xshm_input',
+    'dshow_input',
+    'v4l2_input',
+    'ffmpeg_source',
+  ];
   // Stream Label is last, we don't have a widget type for it
   const essentialWidgetsOrder = [
     WidgetType.AlertBox,
@@ -270,8 +285,10 @@ export default function SourceGrid(p: { activeTab: string; searchTerm: string })
       .filter(source =>
         [
           'dshow_input',
+          'v4l2_input',
           'ffmpeg_source',
           'game_capture',
+          'xshm_input',
           //byOS({ [OS.Windows]: 'screen_capture', [OS.Mac]: 'window_capture' }),
         ].includes(source.value),
       )

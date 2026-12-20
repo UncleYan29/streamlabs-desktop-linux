@@ -44,6 +44,7 @@ import { StreamlabelsManager } from './properties-managers/streamlabels-manager'
 import { WidgetManager } from './properties-managers/widget-manager';
 import { SourceDisplayData } from './sources-data';
 import { ReactiveDataService } from 'app-services';
+import { getOS, OS } from 'util/operating-systems';
 import { IReactiveDataEditorProps } from 'components-react/windows/reactive-data-editor/types';
 
 export { EDeinterlaceFieldOrder, EDeinterlaceMode } from '../../../obs-api';
@@ -135,6 +136,28 @@ export const macSources: TSourceType[] = [
   'syphon-input',
   'decklink-input',
   'mediasoupconnector',
+];
+
+/**
+ * These sources are valid on linux
+ */
+export const linuxSources: TSourceType[] = [
+  'image_source',
+  'color_source',
+  'browser_source',
+  'slideshow',
+  'ffmpeg_source',
+  'text_ft2_source',
+  'scene',
+  'xshm_input',
+  'xcomposite_input',
+  'v4l2_input',
+  'pulse_input_capture',
+  'pulse_output_capture',
+  'alsa_input_capture',
+  'audio_line',
+  'vlc_source',
+  'decklink-input',
 ];
 
 export const reactWidgets: TWidgetType[] = [
@@ -454,7 +477,9 @@ export class SourcesService extends StatefulService<ISourcesState> {
       this.usageStatisticsService.recordFeatureUsage('VLC');
     } else if (type === 'soundtrack_source') {
       this.usageStatisticsService.recordFeatureUsage('soundtrackSource');
-    } else if (type === 'wasapi_input_capture' || type === 'coreaudio_input_capture') {
+    } else if (
+      ['wasapi_input_capture', 'coreaudio_input_capture', 'pulse_input_capture'].includes(type)
+    ) {
       this.usageStatisticsService.recordFeatureUsage('AudioInputSource');
     } else if (type === 'dshow_input') {
       this.usageStatisticsService.recordFeatureUsage('DShowInput');
@@ -468,9 +493,9 @@ export class SourcesService extends StatefulService<ISourcesState> {
           device: device.description,
         });
       }
-    } else if (type === 'window_capture') {
+    } else if (type === 'window_capture' || type === 'xcomposite_input') {
       this.usageStatisticsService.recordFeatureUsage('WindowCapture');
-    } else if (type === 'monitor_capture') {
+    } else if (type === 'monitor_capture' || type === 'xshm_input') {
       this.usageStatisticsService.recordFeatureUsage('DisplayCapture');
     } else if (type === 'game_capture') {
       this.usageStatisticsService.recordFeatureUsage('GameCapture');
@@ -504,11 +529,11 @@ export class SourcesService extends StatefulService<ISourcesState> {
     }
 
     // Needs to happen after properties manager creation, otherwise we can't fetch props
-    if (type === 'wasapi_input_capture') {
+    if (type === 'wasapi_input_capture' || type === 'pulse_input_capture') {
       this.usageStatisticsService.recordAnalyticsEvent('MicrophoneUse', {
         device: checkForDefaultDevice(),
       });
-    } else if (type === 'wasapi_output_capture') {
+    } else if (type === 'wasapi_output_capture' || type === 'pulse_output_capture') {
       checkForDefaultDevice();
     }
 
@@ -562,12 +587,13 @@ export class SourcesService extends StatefulService<ISourcesState> {
         'webm',
       ],
       browser_source: ['html'],
-      text_gdiplus: ['txt'],
+      // Linux has no GDI+
+      [getOS() === OS.Linux ? 'text_ft2_source' : 'text_gdiplus']: ['txt'],
     };
     let ext = realpath.split('.').splice(-1)[0];
     if (!ext) return null;
     ext = ext.toLowerCase();
-    const filename = path.split('\\').splice(-1)[0];
+    const filename = path.split(getOS() === OS.Linux ? '/' : '\\').splice(-1)[0];
 
     const types = Object.keys(SUPPORTED_EXT);
     for (const type of types) {
@@ -592,6 +618,11 @@ export class SourcesService extends StatefulService<ISourcesState> {
         settings = {
           read_from_file: true,
           file: path,
+        };
+      } else if (type === 'text_ft2_source') {
+        settings = {
+          from_file: true,
+          text_file: path,
         };
       }
       if (settings) return this.createSource(filename, type as TSourceType, settings);
@@ -659,6 +690,14 @@ export class SourcesService extends StatefulService<ISourcesState> {
       resolvedSettings.device = this.defaultHardwareService.state.defaultVideoDevice;
     }
 
+    if (
+      type === 'v4l2_input' &&
+      resolvedSettings.device_id === void 0 &&
+      this.defaultHardwareService.state.defaultVideoDevice
+    ) {
+      resolvedSettings.device_id = this.defaultHardwareService.state.defaultVideoDevice;
+    }
+
     return resolvedSettings;
   }
 
@@ -694,6 +733,11 @@ export class SourcesService extends StatefulService<ISourcesState> {
       { description: 'Collab Cam', value: 'mediasoupconnector' },
       { description: 'Application Audio Capture (BETA)', value: 'wasapi_process_output_capture' },
       { description: 'Spout2 capture', value: 'spout_capture' },
+      { description: 'Display Capture', value: 'xshm_input' },
+      { description: 'Window Capture', value: 'xcomposite_input' },
+      { description: 'Video Capture Device', value: 'v4l2_input' },
+      { description: 'Audio Input Capture', value: 'pulse_input_capture' },
+      { description: 'Audio Output Capture', value: 'pulse_output_capture' },
     ];
 
     const availableAllowlistedTypes = allowlistedTypes.filter(type =>
@@ -701,10 +745,13 @@ export class SourcesService extends StatefulService<ISourcesState> {
     );
     // 'scene' is not an obs input type so we have to set it manually
     availableAllowlistedTypes.push({ description: 'Scene', value: 'scene' });
-    availableAllowlistedTypes.push({
-      description: 'Reactive Source',
-      value: 'smart_browser_source',
-    });
+    // Reactive sources need Streamlabs Vision, which has no Linux build
+    if (getOS() !== OS.Linux) {
+      availableAllowlistedTypes.push({
+        description: 'Reactive Source',
+        value: 'smart_browser_source',
+      });
+    }
     return availableAllowlistedTypes;
   }
 

@@ -38,6 +38,7 @@ import { UsageStatisticsService } from 'services/usage-statistics';
 import * as remote from '@electron/remote';
 import { RealmService } from 'app-services';
 import { DiagnosticsService } from 'services/diagnostics';
+import { getOS, OS } from 'util/operating-systems';
 
 // // TODO: commented until we remove slap library
 // // For React Windows
@@ -53,7 +54,10 @@ const isPreview = !!Utils.env.SLOBS_PREVIEW;
 const logTypes = ['debug', 'error', 'info', 'log'] as const;
 type TLogType = typeof logTypes[number];
 
-if (isProduction) {
+// This is not an official build, so it does not report to Streamlabs' Sentry
+const isReportingErrors = isProduction && getOS() !== OS.Linux;
+
+if (isReportingErrors) {
   electron.crashReporter.addExtraParameter('windowId', Utils.getWindowId());
 }
 
@@ -131,7 +135,7 @@ if (!isProduction) {
   console.log(`${windowId} - PID: ${process.pid}`);
 }
 
-if (isProduction || process.env.SLOBS_REPORT_TO_SENTRY) {
+if (isReportingErrors || process.env.SLOBS_REPORT_TO_SENTRY) {
   const sampleRate = isPreview || process.env.SLOBS_REPORT_TO_SENTRY ? 1.0 : 0.1;
   const isSampled = Math.random() < sampleRate;
 

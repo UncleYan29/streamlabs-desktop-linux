@@ -1,6 +1,7 @@
 export enum OS {
   Windows = 'win32',
   Mac = 'darwin',
+  Linux = 'linux',
 }
 
 type TOSHandlerMap<TReturn> = { [os in OS]: (() => TReturn) | TReturn };

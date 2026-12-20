@@ -198,6 +198,9 @@ function PanelForm(p: { source: AudioSource }) {
         'coreaudio_input_capture',
         'dshow_input',
         'macos_avcapture',
+        'pulse_input_capture',
+        'alsa_input_capture',
+        'v4l2_input',
       ].includes(source.type)
     : false;
 

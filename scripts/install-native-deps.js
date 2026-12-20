@@ -65,6 +65,29 @@ function downloadFile(srcUrl, dstPath) {
   });
 }
 
+/**
+ * Streamlabs publishes no Linux binaries, so linux/build-engine.sh builds the modules locally
+ */
+function installLinuxModules(dependencies) {
+  const built = path.join(
+    process.env.SLOBS_LINUX_WORK || path.join(process.cwd(), 'linux', '.work'),
+    'native',
+  );
+
+  dependencies.forEach(({ name }) => {
+    const source = path.join(built, name);
+    if (!fs.existsSync(path.join(source, 'package.json'))) {
+      throw new Error(`${source} is missing. Run linux/build-engine.sh first.`);
+    }
+
+    log_info('Installing ' + name);
+    const target = path.join(node_modules, name);
+    sh.rm('-rf', target);
+    // cp keeps the symbolic links between library versions, shelljs does not
+    executeCmd(`cp -a "${source}" "${target}"`, { silent: true });
+  });
+}
+
 async function runScript() {
   colors.blue('----Streamlabs Desktop native dependecies installation----');
 
@@ -74,6 +97,11 @@ async function runScript() {
     const dependecies = root.root;
     let os = '';
     let arch = '';
+
+    if (process.platform === 'linux') {
+      installLinuxModules(dependecies.filter(dependency => dependency.linux));
+      return;
+    }
 
     if (process.platform === 'win32') {
       os = 'win64';

@@ -3,6 +3,7 @@ import { SceneItem } from 'services/scenes';
 import { FontLibraryService } from 'services/font-library';
 import { Inject } from 'services/core/injector';
 import path from 'path';
+import { IInput } from '../../../../../obs-api';
 import { byOS, OS } from 'util/operating-systems';
 import Utils from 'services/utils';
 
@@ -58,27 +59,30 @@ export class TextNode extends Node<ISchema, IContext> {
       [OS.Windows]: () => {
         input.update(this.data.settings);
       },
-      [OS.Mac]: () => {
-        // Translate GDI+ settings to Freetype settings
-        const color1 = this.resetAlpha(this.data.settings.color);
-        const color2 = this.data.settings.gradient
-          ? this.resetAlpha(this.data.settings.gradient_color)
-          : this.resetAlpha(this.data.settings.color);
+      [OS.Mac]: () => this.updateFreetypeInput(input),
+      [OS.Linux]: () => this.updateFreetypeInput(input),
+    });
+  }
 
-        input.update({
-          color1,
-          color2,
-          custom_font: this.data.settings.custom_font,
-          font: this.data.settings.font,
-          text: this.data.settings.text,
-          outline: this.data.settings.outline,
-        });
-      },
+  private updateFreetypeInput(input: IInput) {
+    // Translate GDI+ settings to Freetype settings
+    const color1 = this.resetAlpha(this.data.settings.color);
+    const color2 = this.data.settings.gradient
+      ? this.resetAlpha(this.data.settings.gradient_color)
+      : this.resetAlpha(this.data.settings.color);
+
+    input.update({
+      color1,
+      color2,
+      custom_font: this.data.settings.custom_font,
+      font: this.data.settings.font,
+      text: this.data.settings.text,
+      outline: this.data.settings.outline,
     });
   }
 
   /**
-   * Forces 100% alpha on a color (used by mac)
+   * Forces 100% alpha on a color (used by mac and linux)
    * @param color An integer color
    */
   private resetAlpha(color: number) {

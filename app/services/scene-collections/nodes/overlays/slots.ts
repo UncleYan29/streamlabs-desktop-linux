@@ -184,7 +184,7 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
       return { ...details, content } as IItemSchema;
     }
 
-    if (sceneNode.type === 'dshow_input') {
+    if (sceneNode.type === 'dshow_input' || sceneNode.type === 'v4l2_input') {
       const content = new WebcamNode();
       await content.save({ sceneItem: sceneNode, assetsPath: context.assetsPath });
       return { ...details, content } as IItemSchema;
@@ -230,6 +230,7 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
     const webcamSourceType = byOS<TSourceType>({
       [OS.Windows]: 'dshow_input',
       [OS.Mac]: 'macos_avcapture',
+      [OS.Linux]: 'v4l2_input',
     });
 
     if (obj.content instanceof WebcamNode) {
@@ -289,13 +290,17 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
         obj.scaleX *= obj.content.data.width / this.videoSettingsService.baseWidth;
         obj.scaleY *= obj.content.data.height / this.videoSettingsService.baseHeight;
       } else {
-        // We will not load this source at all on mac
+        // We will not load this source at all on mac and linux
         return;
       }
     } else if (obj.content instanceof TextNode) {
       sceneItem = context.scene.createAndAddSource(
         obj.name,
-        byOS({ [OS.Windows]: 'text_gdiplus', [OS.Mac]: 'text_ft2_source' }),
+        byOS({
+          [OS.Windows]: 'text_gdiplus',
+          [OS.Mac]: 'text_ft2_source',
+          [OS.Linux]: 'text_ft2_source',
+        }),
         {},
         { id, select: false, display },
       );
@@ -316,7 +321,11 @@ export class SlotsNode extends ArrayNode<TSlotSchema, IContext, TSceneNode> {
     } else if (obj.content instanceof StreamlabelNode) {
       sceneItem = context.scene.createAndAddSource(
         obj.name,
-        byOS({ [OS.Windows]: 'text_gdiplus', [OS.Mac]: 'text_ft2_source' }),
+        byOS({
+          [OS.Windows]: 'text_gdiplus',
+          [OS.Mac]: 'text_ft2_source',
+          [OS.Linux]: 'text_ft2_source',
+        }),
         {},
         { id, select: false, display },
       );

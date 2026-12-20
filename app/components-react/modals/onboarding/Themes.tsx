@@ -83,6 +83,8 @@ export function Themes(p: IOnboardingStepProps) {
     return byOS<Record<string, string>>({
       [OS.Windows]: THEME_MAP.ULTRA,
       [OS.Mac]: THEME_MAP.ULTRA_MAC,
+      // The Windows list has overlays that need Windows-only sources
+      [OS.Linux]: THEME_MAP.ULTRA_MAC,
     });
   }, [isPrime]);
   useEffect(() => {

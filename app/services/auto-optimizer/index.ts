@@ -529,6 +529,7 @@ export class AutoOptimizerService extends PersistentStatefulService<IAutoOptimiz
       const sourceType = byOS({
         [OS.Windows]: 'dshow_input' as const,
         [OS.Mac]: 'macos_avcapture' as const,
+        [OS.Linux]: 'v4l2_input' as const,
       });
       this.windowsService.showWindow({
         componentName: 'AddSource',
@@ -817,7 +818,7 @@ export class AutoOptimizerService extends PersistentStatefulService<IAutoOptimiz
 
   private getAdvice(): IAutoOptimizerAdvice | undefined {
     const hasVideoCapture = this.sourcesService.views.sources.some(source =>
-      ['dshow_input', 'macos_avcapture', 'av_capture_input'].includes(source.type),
+      ['dshow_input', 'macos_avcapture', 'av_capture_input', 'v4l2_input'].includes(source.type),
     );
     if (!hasVideoCapture) {
       return {

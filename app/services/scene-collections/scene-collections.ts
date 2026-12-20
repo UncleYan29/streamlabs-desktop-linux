@@ -1164,10 +1164,14 @@ export class SceneCollectionsService extends Service implements ISceneCollection
   private setupDefaultAudio(desktopAudioDevice?: string, micDevice?: string) {
     // On macOS, most users will not have an audio capture device, so
     // we do not create it automatically.
-    if (getOS() === OS.Windows) {
+    if (getOS() !== OS.Mac) {
       this.sourcesService.createSource(
         'Desktop Audio',
-        byOS({ [OS.Windows]: 'wasapi_output_capture', [OS.Mac]: 'coreaudio_output_capture' }),
+        byOS({
+          [OS.Windows]: 'wasapi_output_capture',
+          [OS.Mac]: 'coreaudio_output_capture',
+          [OS.Linux]: 'pulse_output_capture',
+        }),
         { device_id: desktopAudioDevice },
         { channel: E_AUDIO_CHANNELS.OUTPUT_1 },
       );
@@ -1178,7 +1182,11 @@ export class SceneCollectionsService extends Service implements ISceneCollection
       : undefined;
     this.sourcesService.createSource(
       'Mic/Aux',
-      byOS({ [OS.Windows]: 'wasapi_input_capture', [OS.Mac]: 'coreaudio_input_capture' }),
+      byOS({
+        [OS.Windows]: 'wasapi_input_capture',
+        [OS.Mac]: 'coreaudio_input_capture',
+        [OS.Linux]: 'pulse_input_capture',
+      }),
       { device_id: micDevice || defaultId },
       { channel: E_AUDIO_CHANNELS.INPUT_1 },
     );
@@ -1525,13 +1533,19 @@ export class SceneCollectionsService extends Service implements ISceneCollection
       return;
     }
 
-    // add game capture source
-    scene.createAndAddSource('Game Capture', 'game_capture', {}, { display: 'horizontal' });
+    if (getOS() === OS.Linux) {
+      // There is no game capture on Linux, capture the display instead
+      scene.createAndAddSource('Display Capture', 'xshm_input', {}, { display: 'horizontal' });
+    } else {
+      // add game capture source
+      scene.createAndAddSource('Game Capture', 'game_capture', {}, { display: 'horizontal' });
+    }
 
     // add webcam source
     const type = byOS({
       [OS.Windows]: 'dshow_input',
       [OS.Mac]: 'macos_avcapture',
+      [OS.Linux]: 'v4l2_input',
     }) as TSourceType;
 
     const defaultSource = this.defaultHardwareService.state.defaultVideoDevice;

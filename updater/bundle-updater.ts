@@ -299,6 +299,11 @@ module.exports = async (basePath: string) => {
     useLocalBundles = true;
   }
 
+  // The server only has bundles for Windows and macOS. Linux gets its bundles with the package.
+  if (process.platform === 'linux') {
+    useLocalBundles = true;
+  }
+
   const forceLocalBundles = path.join(basePath, '../../force-local-bundles');
   if (fs.existsSync(forceLocalBundles)) {
     useLocalBundles = true;

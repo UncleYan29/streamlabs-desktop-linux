@@ -117,7 +117,8 @@ export function VirtualWebcamSettings() {
           name={v.outputSelection}
         />
       )}
-      {isInstalled && <UninstallVirtualWebcam />}
+      {/* On Linux the module belongs to the system's package manager */}
+      {isInstalled && getOS() !== OS.Linux && <UninstallVirtualWebcam />}
     </div>
   );
 }
@@ -175,6 +176,8 @@ function ManageVirtualWebcam(p: { isRunning: boolean }) {
 }
 
 function InstallVirtualWebcam(p: { isUpdate: boolean; name: string }) {
+  if (getOS() === OS.Linux) return <InstallV4l2Loopback />;
+
   const message = p.isUpdate
     ? $t(
         'The Virtual Webcam plugin needs to be updated before it can be started. This requires administrator privileges.',
@@ -202,6 +205,28 @@ function InstallVirtualWebcam(p: { isUpdate: boolean; name: string }) {
         onClick={() => handleInstall()}
       >
         {buttonText}
+      </Button>
+    </ObsSettingsSection>
+  );
+}
+
+function InstallV4l2Loopback() {
+  return (
+    <ObsSettingsSection>
+      <p>{$t('Virtual Webcam needs the v4l2loopback kernel module. Install it in a terminal:')}</p>
+      <p>
+        <code>sudo apt install v4l2loopback-dkms</code>
+        <br />
+        <code>
+          sudo modprobe v4l2loopback exclusive_caps=1 card_label=&quot;Streamlabs Desktop&quot;
+        </code>
+      </p>
+      <Button
+        className="button button--action"
+        style={{ marginBottom: '16px' }}
+        onClick={() => Services.VirtualWebcamService.actions.install()}
+      >
+        {$t('Check Again')}
       </Button>
     </ObsSettingsSection>
   );

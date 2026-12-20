@@ -18,7 +18,7 @@ import omit from 'lodash/omit';
 import { assertIsDefined } from '../../util/properties-type-guards';
 import { SourceFiltersService } from '../source-filters';
 import { TransitionsService } from 'services/transitions';
-import { byOS, OS } from 'util/operating-systems';
+import { byOS, getOS, OS } from 'util/operating-systems';
 
 @ServiceHelper('SourcesService')
 export class Source implements ISourceApi {
@@ -283,6 +283,42 @@ export class Source implements ISourceApi {
   }
 
   /**
+   * Translates KeyboardEvent.key to an X11 key symbol
+   */
+  private getX11Keysym(key: string): number {
+    const named: Dictionary<number> = {
+      Backspace: 0xff08,
+      Tab: 0xff09,
+      Enter: 0xff0d,
+      Escape: 0xff1b,
+      Home: 0xff50,
+      ArrowLeft: 0xff51,
+      ArrowUp: 0xff52,
+      ArrowRight: 0xff53,
+      ArrowDown: 0xff54,
+      PageUp: 0xff55,
+      PageDown: 0xff56,
+      End: 0xff57,
+      Insert: 0xff63,
+      Shift: 0xffe1,
+      Control: 0xffe3,
+      CapsLock: 0xffe5,
+      Alt: 0xffe9,
+      Meta: 0xffeb,
+      Delete: 0xffff,
+    };
+    if (named[key]) return named[key];
+
+    const functionKey = /^F(\d+)$/.exec(key);
+    if (functionKey) return 0xffbd + Number(functionKey[1]);
+
+    // Latin-1 characters are their own symbol, other Unicode characters have a prefix
+    const codePoint = key.codePointAt(0) ?? 0;
+    if (Array.from(key).length > 1) return 0;
+    return codePoint < 0x100 ? codePoint : 0x1000000 + codePoint;
+  }
+
+  /**
    * works only for browser_source
    */
   @ExecuteInWorkerProcess()
@@ -423,6 +459,12 @@ export class Source implements ISourceApi {
           }
         }
       },
+      [OS.Linux]: () => {
+        // Only printable keys have text, the others are known by their X11 key symbol
+        nativeVkey = this.getX11Keysym(key);
+        if (key === 'Enter') normalizedText = '\r';
+        else if (Array.from(key).length > 1) normalizedText = '';
+      },
     });
 
     if (!ignoreKeypress) {
@@ -433,7 +475,8 @@ export class Source implements ISourceApi {
         {
           modifiers: altKey | ctrlKey | shiftKey,
           text: normalizedText,
-          nativeModifiers: 0,
+          // obs-browser reads the modifiers from here on Linux
+          nativeModifiers: getOS() === OS.Linux ? altKey | ctrlKey | shiftKey : 0,
           nativeScancode: 0,
           nativeVkey,
         },

@@ -54,12 +54,15 @@ export class ProtocolLinksService extends Service {
     });
 
     // Check if this instance was started with a protocol link
+    const handleArgv = () => {
+      argv.forEach(arg => {
+        if (arg.match(/^slobs:\/\//)) this.handleLink(arg);
+      });
+    };
+
     byOS({
-      [OS.Windows]: () => {
-        argv.forEach(arg => {
-          if (arg.match(/^slobs:\/\//)) this.handleLink(arg);
-        });
-      },
+      [OS.Windows]: handleArgv,
+      [OS.Linux]: handleArgv,
       [OS.Mac]: () => {
         electron.ipcRenderer.send('protocolLinkReady');
       },

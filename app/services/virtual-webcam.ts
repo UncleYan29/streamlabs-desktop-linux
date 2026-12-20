@@ -108,6 +108,9 @@ export class VirtualWebcamService extends PersistentStatefulService<IVirtualWebc
       [OS.Windows]: () => {
         this.setInstallStatus();
       },
+      [OS.Linux]: () => {
+        this.setInstallStatus();
+      },
       [OS.Mac]: () => {
         const result = obs.NodeObs.OBS_service_isVirtualCamPluginInstalled();
         if (result === obs.EVcamInstalledStatus.Installed) {
@@ -142,6 +145,9 @@ export class VirtualWebcamService extends PersistentStatefulService<IVirtualWebc
     let errorMessage = '';
     byOS({
       [OS.Windows]: () => {
+        errorMessage = $t('Unable to start virtual camera.');
+      },
+      [OS.Linux]: () => {
         errorMessage = $t('Unable to start virtual camera.');
       },
       [OS.Mac]: () => {
@@ -250,6 +256,11 @@ export class VirtualWebcamService extends PersistentStatefulService<IVirtualWebc
       [OS.Windows]: () => {
         obs.NodeObs.OBS_service_installVirtualCamPlugin();
 
+        this.setInstallStatus();
+      },
+      [OS.Linux]: () => {
+        // The camera is the v4l2loopback kernel module, which the user installs with apt.
+        // Look again, they may have done so since the app started.
         this.setInstallStatus();
       },
       [OS.Mac]: () => {

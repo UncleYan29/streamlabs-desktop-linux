@@ -98,6 +98,9 @@ const semver = require('semver');
 const windowStateKeeper = require('electron-window-state');
 const pid = require('process').pid;
 
+// The preview is an X11 window inside ours, so on Wayland the app has to run through XWayland
+if (process.platform === 'linux') app.commandLine.appendSwitch('ozone-platform', 'x11');
+
 app.commandLine.appendSwitch('force-ui-direction', 'ltr');
 app.commandLine.appendSwitch(
   'ignore-connections-limit',
@@ -521,7 +524,8 @@ async function startApp() {
     app.exit();
   }
 
-  if (pjson.env === 'production') {
+  // The Linux build is not an official one, so it does not report to Streamlabs' Sentry
+  if (pjson.env === 'production' && process.platform !== 'linux') {
     Raven.config(pjson.sentryFrontendDSN, {
       release: process.env.SLOBS_VERSION,
     }).install((err, initialErr, eventId) => {
@@ -798,7 +802,8 @@ const hardwareAccelerationDisabled = fs.existsSync(haDisableFile);
 if (hardwareAccelerationDisabled) app.disableHardwareAcceleration();
 console.log(`Electron hardware acceleration disabled by setting: ${hardwareAccelerationDisabled}`);
 
-app.setAsDefaultProtocolClient('slobs');
+// On Linux the desktop file of the package declares the protocol
+if (process.platform !== 'linux') app.setAsDefaultProtocolClient('slobs');
 
 app.on('second-instance', (event, argv, cwd, additionalData) => {
   if (shutdownStarted) {
@@ -851,6 +856,8 @@ ipcMain.on('protocolLinkReady', () => {
 
 app.on('ready', () => {
   if (
+    // Linux packages are updated by the package manager
+    process.platform !== 'linux' &&
     !process.argv.includes('--skip-update') &&
     (process.env.NODE_ENV === 'production' || process.env.SLOBS_FORCE_AUTO_UPDATE)
   ) {

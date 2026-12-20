@@ -70,6 +70,20 @@ export class WebcamNode extends Node<ISchema, IContext> {
             context.sceneItem,
           );
         },
+        [OS.Linux]: () => {
+          const selected = this.getV4l2Resolutions(context.sceneItem).find(
+            res => res.value === String(input.settings['resolution']),
+          );
+
+          // Without a fixed resolution the camera decides, so use what it delivers
+          return (
+            selected ?? {
+              value: '-1',
+              width: context.sceneItem.width,
+              height: context.sceneItem.height,
+            }
+          );
+        },
       });
     } else {
       resolution = this.performInitialSetup(context.sceneItem);
@@ -120,6 +134,7 @@ export class WebcamNode extends Node<ISchema, IContext> {
     const deviceProperty = byOS({
       [OS.Windows]: () => input.properties.get('video_device_id') as IListProperty,
       [OS.Mac]: () => input.properties.get('device') as IListProperty,
+      [OS.Linux]: () => input.properties.get('device_id') as IListProperty,
     });
 
     // Stop loading if there aren't any devices
@@ -157,7 +172,15 @@ export class WebcamNode extends Node<ISchema, IContext> {
           );
         });
       },
+      [OS.Linux]: () => {
+        input.update({ device_id: device });
+
+        return this.getV4l2Resolutions(item);
+      },
     });
+
+    // The device did not report any resolutions
+    if (!resolutionOptions.length) return;
 
     // Group resolutions by aspect ratio
     const grouped = new Map<number, IResolution[]>();
@@ -207,7 +230,22 @@ export class WebcamNode extends Node<ISchema, IContext> {
     byOS({
       [OS.Windows]: () => input.update({ resolution }),
       [OS.Mac]: () => input.update({ preset: resolution }),
+      [OS.Linux]: () => input.update({ resolution: Number(resolution) }),
     });
+  }
+
+  /**
+   * v4l2_input stores a resolution as one number and -1 means it is left to the device
+   */
+  private getV4l2Resolutions(item: SceneItem): IResolution[] {
+    const property = item.getObsInput().properties.get('resolution') as IListProperty;
+
+    return property.details.items
+      .filter(option => Number(option.value) > 0)
+      .map(option => {
+        const [width, height] = option.name.split('x').map(Number);
+        return { width, height, value: String(option.value) };
+      });
   }
 
   applyScaleAndCrop(item: SceneItem, scale: number, crop: ICrop) {
